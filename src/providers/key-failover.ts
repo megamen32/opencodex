@@ -720,10 +720,13 @@ export function rateLimitRetryPolicyFor(
   if (policy) {
     if (policy.enabled === false) return null;
     // Fail closed: only explicit key auth or the documented omitted-default (undefined == key for
-    // custom API-key providers) may use same-key replays. OAuth/forward are never replayed on the
-    // same token, local runtimes have no remote key to preserve, and unknown/custom values are
-    // rejected rather than guessed at.
-    if (provider.authMode !== undefined && provider.authMode !== "key") return null;
+    // custom API-key providers) may use same-key replays. Canonical ChatGPT forward auth is the
+    // narrow exception when the operator supplies an explicit total, because the native forward
+    // route owns a replay-safe pre-stream request boundary. OAuth, local runtimes, and custom
+    // forward destinations remain rejected rather than guessed at.
+    const explicitCanonicalForward = policy.attempts !== undefined
+      && isCanonicalOpenAiForwardProvider(provider);
+    if (provider.authMode !== undefined && provider.authMode !== "key" && !explicitCanonicalForward) return null;
     return {
       enabled: policy.enabled ?? DEFAULT_RATE_LIMIT_RETRY.enabled,
       attempts: policy.attempts ?? DEFAULT_RATE_LIMIT_RETRY.attempts,
