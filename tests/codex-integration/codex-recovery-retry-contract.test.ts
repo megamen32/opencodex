@@ -19,3 +19,13 @@ test("real quota cooldown remains 429", async () => {
   expect(response.headers.get("retry-after")).toBe("60");
   expect(proxyErrorPresentation(response)).toBe("cooldown");
 });
+
+import { buildProviderTableBlock } from "../../src/codex/inject/config-toml";
+
+test("OCX managed provider table retains the retry policy after reinjection", () => {
+  const block = buildProviderTableBlock(10102, true);
+  expect(block).toContain("request_max_retries = 100");
+  expect(block).toContain("stream_max_retries = 100");
+  expect(block).toContain("stream_idle_timeout_ms = 900000");
+  expect(block).toContain("supports_websockets = true");
+});
