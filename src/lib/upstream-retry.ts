@@ -1039,7 +1039,7 @@ export async function fetchWithTransientRetry(
     );
     const delay = retryBackoffDelayMs(attempt, {
       baseDelayMs: TRANSIENT_RETRY_BASE_DELAY_MS,
-      maxDelayMs: TRANSIENT_RETRY_MAX_DELAY_MS,
+      maxDelayMs: budget > 10 ? 60_000 : TRANSIENT_RETRY_MAX_DELAY_MS,
       headers: res.headers,
       retryAfterIsLowerBound: true,
     });

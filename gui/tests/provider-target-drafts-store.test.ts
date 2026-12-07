@@ -156,3 +156,27 @@ test("JSON merge keeps prototype-named keys as own data and labels drop composit
   expect(({} as { polluted?: boolean }).polluted).toBeUndefined();
   expect(providerDraftTargetLabel("https://hub.example\u0000key-material")).toBe("https://hub.example");
 });
+
+test("ChatGPT retry policy persists all changed settings without losing existing fields", () => {
+  const saved = provider({
+    name: "openai",
+    transientRetryOn5xx: { enabled: true, attempts: 10, holdMaxMs: 45000 },
+    retryOn429: { enabled: true, attempts: 10, respectRetryAfter: true },
+    retryOnReset: { enabled: true, replacements: 2 },
+  });
+  const baseline = providerSettingsDraftFromItem(saved);
+  expect(baseline.subscriptionRetries).toBe("9");
+  expect(baseline.rateLimitRetry.attempts).toBe("10");
+  expect(baseline.resetRetries).toBe("2");
+  const draft = {
+    ...baseline, subscriptionRetries: "999", waitForRecovery: true,
+    rateLimitRetry: { ...baseline.rateLimitRetry, intervalMs: "10000", maxIntervalMs: "600000" },
+    resetRetries: "",
+  };
+  expect(providerSettingsFieldsDirty(draft, saved)).toBe(true);
+  expect(providerSettingsDeltaPatch(draft, baseline, saved, saved.baseUrl).patch).toEqual({
+    transientRetryOn5xx: { enabled: true, attempts: 1000, holdMaxMs: 45000, waitForRecovery: true },
+    retryOn429: { enabled: true, attempts: 10, intervalMs: 10000, maxIntervalMs: 600000, respectRetryAfter: true },
+    retryOnReset: null,
+  });
+});

@@ -932,6 +932,8 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
       omitReasoningEffortWithToolsModels: p.omitReasoningEffortWithToolsModels,
       upstreamHttpVersion: p.upstreamHttpVersion,
       transientRetryOn5xx: p.transientRetryOn5xx,
+      retryOn429: p.retryOn429,
+      retryOnReset: p.retryOnReset,
       upstreamWebsocket: p.upstreamWebsocket, // Unset keeps upstream WebSocket enabled for canonical OpenAI.
       authMode: p.authMode,
       apiKeyTransport: p.apiKeyTransport,

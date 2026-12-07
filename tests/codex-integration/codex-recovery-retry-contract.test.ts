@@ -29,3 +29,37 @@ test("OCX managed provider table retains the retry policy after reinjection", ()
   expect(block).toContain("stream_idle_timeout_ms = 900000");
   expect(block).toContain("supports_websockets = true");
 });
+
+import { waitForCodexRecovery } from "../../src/codex/auth-context";
+
+test("local recovery waits across any number of windows, never before the deadline", async () => {
+  const controller = new AbortController();
+  const waits: number[] = [];
+  let selections = 0;
+  const result = await waitForCodexRecovery(async () => {
+    if (++selections <= 12) throw new CodexRecoveryWithheldError("main", Date.now() + 30000);
+    return "ready";
+  }, () => true, controller.signal, async (ms, signal) => {
+    expect(signal).toBe(controller.signal);
+    waits.push(ms);
+  });
+  expect(result).toBe("ready");
+  expect(selections).toBe(13);
+  expect(waits).toHaveLength(12);
+  expect(waits.every(ms => ms >= 29900)).toBe(true);
+});
+
+test("local recovery cancellation and terminal errors stop without another attempt", async () => {
+  const controller = new AbortController();
+  let attempts = 0;
+  const error = new Error("cancelled");
+  await expect(waitForCodexRecovery(async () => {
+    attempts++;
+    throw new CodexRecoveryWithheldError("main", Date.now() + 30000);
+  }, () => true, controller.signal, async () => controller.abort(error))).rejects.toBe(error);
+  expect(attempts).toBe(1);
+
+  const terminal = new CodexAccountCooldownError("main", Date.now() + 60000);
+  await expect(waitForCodexRecovery(async () => { throw terminal; }, () => true,
+    new AbortController().signal, async () => { throw new Error("should not wait"); })).rejects.toBe(terminal);
+});

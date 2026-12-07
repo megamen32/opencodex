@@ -919,6 +919,7 @@ export async function handleResponsesCompact(
           requestScopedMainCredential,
           beginCodexAccountSelection: codexAccountSelectionForTurn(turnAdmissionLease),
           signal: req.signal,
+          waitForRecovery: true,
           nativeMainRefreshDependencies: options.nativeMainRefreshDependencies,
           // #4778: the same retention the regular Responses path passes at its final auth. The
           // post-429 guard below only declines to move AFTER this resolution has already bound

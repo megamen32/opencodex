@@ -9,7 +9,9 @@ export interface ProvidersConfig {
     defaultModel?: string;
     models?: string[];
     liveModels?: boolean;
-    transientRetryOn5xx?: { enabled?: boolean; attempts?: number; holdMaxMs?: number };
+    transientRetryOn5xx?: { enabled?: boolean; attempts?: number; holdMaxMs?: number; waitForRecovery?: boolean };
+    retryOn429?: { enabled?: boolean; attempts?: number; intervalMs?: number; maxIntervalMs?: number; respectRetryAfter?: boolean };
+    retryOnReset?: { enabled?: boolean; replacements?: number };
     upstreamHttpVersion?: "auto" | "http1.1" | "h1" | "http2" | "h2";
     reasoningWireFormat?: "gateway-object";
     preserveResponsesReasoningContent?: boolean;
