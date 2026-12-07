@@ -541,6 +541,9 @@ describe("PATCH and POST validate the settings they name", () => {
     await withServer({ openai: { adapter: "openai-responses", authMode: "forward",
       baseUrl: "https://chatgpt.com/backend-api/codex", codexAccountMode: "direct" } }, async url => {
       const path = "/api/providers?name=openai";
+      // Existing canonical DNS can be synthetic on proxy networks. A retry-only
+      // edit should not re-admit the destination; edits to transport still must.
+      const dns = spyOn(destinationPolicy, "providerDestinationResolvedError").mockResolvedValue("documentation address");
       const policy = { attempts: 1000, holdMaxMs: 120000, waitForRecovery: true };
       const retryOn429 = { enabled: true, attempts: 20, intervalMs: 10000, maxIntervalMs: 600000, respectRetryAfter: true };
       const retryOnReset = { enabled: true, replacements: 2 };
@@ -548,6 +551,9 @@ describe("PATCH and POST validate the settings they name", () => {
       expect(loadConfig().providers.openai?.retryOn429).toEqual(retryOn429);
       expect(loadConfig().providers.openai?.retryOnReset).toEqual(retryOnReset);
       expect(loadConfig().providers.openai?.transientRetryOn5xx).toEqual(policy);
+      expect(dns).not.toHaveBeenCalled();
+      expect((await send(url, path, "PATCH", { baseUrl: "https://chatgpt.com/backend-api/codex" })).status).toBe(400);
+      expect(dns).toHaveBeenCalled();
       const rows = await (await fetch(new URL("/api/providers", url))).json() as Array<Record<string, unknown>>;
       expect(rows.find(row => row.name === "openai")?.transientRetryOn5xx).toEqual(policy);
       expect(rows.find(row => row.name === "openai")?.retryOn429).toEqual(retryOn429);
