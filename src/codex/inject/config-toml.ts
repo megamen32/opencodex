@@ -176,6 +176,9 @@ export function buildProviderTableBlockForTarget(
     // env_http_headers table this line used to emit.
     lines.push(`env_key = ${tomlString(target.tokenEnv)}`);
   }
+  // This deployment favors long-lived Codex turns over early transport failure.
+  // Keep these in the managed table so reinjection cannot discard the policy.
+  lines.push("request_max_retries = 100", "stream_max_retries = 100", "stream_idle_timeout_ms = 900000");
   if (supportsWebsockets) lines.push("supports_websockets = true");
   // Codex defaults explicit Cyber access-program selections to off for any provider id other
   // than `openai` (openai/codex 708e3e2c70; codex-rs/model-provider-info/src/lib.rs:706-710
