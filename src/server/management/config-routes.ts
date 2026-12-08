@@ -12,6 +12,7 @@ import { mainAccountHardLockFallbackSchema } from "../../config/schema/main-acco
 import { anthropicSidecarPatchError } from "../../config/schema/anthropic-account-pool";
 import { isAnthropicInstanceId } from "../../providers/anthropic-instance-id";
 import { captureConfigTopLevelRollback } from "../../config/rebase-provenance";
+import { setReplayRefusalRetryable } from "../../lib/upstream-retry";
 import { adoptReserveCapabilityMigration, isCodexReserveEnabled, RESERVE_CAPABILITY_MIGRATION_VERSION } from "../../config/reserve-capability";
 import { readConfigFileSnapshot } from "../../config/diagnostics";
 import type { IntegrationClientId } from "../../integrations/registry";
@@ -448,6 +449,7 @@ async function handleConfigRoutesImpl(ctx: ManagementContext): Promise<Response 
       // array response has four consumers that would have to change with it.
       timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
       codexAutoStart: codexAutoStartEnabled(config),
+      replayRefusalRetryable: config.replayRefusalRetryable === true,
       port: config.port,
       hostname: config.hostname ?? "127.0.0.1",
       streamMode: config.streamMode ?? "auto",
@@ -562,6 +564,7 @@ async function handleConfigRoutesImpl(ctx: ManagementContext): Promise<Response 
     if (!isPlainRecord(parsedBody)) return jsonResponse({ error: "settings body must be an object" }, 400);
     const body = parsedBody as {
       codexAutoStart?: unknown;
+      replayRefusalRetryable?: unknown;
       streamMode?: unknown;
       appOwnedMemoryBudgetMb?: unknown;
       codexAccountPickerEnabled?: unknown;
@@ -582,6 +585,7 @@ async function handleConfigRoutesImpl(ctx: ManagementContext): Promise<Response 
       reasoningRetention?: unknown;
     };
     if (body.codexAutoStart === undefined
+      && body.replayRefusalRetryable === undefined
       && body.streamMode === undefined
       && body.appOwnedMemoryBudgetMb === undefined
       && body.codexAccountPickerEnabled === undefined
@@ -600,10 +604,13 @@ async function handleConfigRoutesImpl(ctx: ManagementContext): Promise<Response 
       && body.compactionRecovery === undefined
       && body.reasoningRetention === undefined
       && body.memoryModels === undefined) {
-      return jsonResponse({ error: "provide codexAutoStart, streamMode, appOwnedMemoryBudgetMb, codexAccountPickerEnabled, codexQuotaAutoRefresh, oauthOpenBrowser, showCodexCredits, ultraFastTier, fastRows, codexMainAccountHardLock, codexMainAccountHardLockThresholds, codexMainAccountHardLockFallback, codexDesktopAuthless, codexReserveEnabled, codexClientCompaction, compactionRouting, compactionRecovery, reasoningRetention, or memoryModels" }, 400);
+      return jsonResponse({ error: "provide codexAutoStart, replayRefusalRetryable, streamMode, appOwnedMemoryBudgetMb, codexAccountPickerEnabled, codexQuotaAutoRefresh, oauthOpenBrowser, showCodexCredits, ultraFastTier, fastRows, codexMainAccountHardLock, codexMainAccountHardLockThresholds, codexMainAccountHardLockFallback, codexDesktopAuthless, codexReserveEnabled, codexClientCompaction, compactionRouting, compactionRecovery, reasoningRetention, or memoryModels" }, 400);
     }
     if (body.codexAutoStart !== undefined && typeof body.codexAutoStart !== "boolean") {
       return jsonResponse({ error: "codexAutoStart boolean is required" }, 400);
+    }
+    if (body.replayRefusalRetryable !== undefined && typeof body.replayRefusalRetryable !== "boolean") {
+      return jsonResponse({ error: "replayRefusalRetryable boolean is required" }, 400);
     }
     if (body.showCodexCredits !== undefined && typeof body.showCodexCredits !== "boolean") {
       return jsonResponse({ error: "showCodexCredits boolean is required" }, 400);
@@ -729,6 +736,7 @@ async function handleConfigRoutesImpl(ctx: ManagementContext): Promise<Response 
       const clientCompactionWasEnabled = config.codexClientCompaction === true;
       const fastRowsWasEnabled = config.fastRows !== false;
       const restoreCompactionRouting = captureConfigTopLevelRollback(config, ["compactionRouting", "compactionRecovery", "memoryModels", "reasoningRetention"]);
+      const restoreReplayRefusalRetryable = captureConfigTopLevelRollback(config, ["replayRefusalRetryable"]);
       const previousSettings = {
         codexAutoStart: config.codexAutoStart,
         hasCodexAutoStart: Object.hasOwn(config, "codexAutoStart"),
@@ -769,6 +777,7 @@ async function handleConfigRoutesImpl(ctx: ManagementContext): Promise<Response 
         if (typeof body.codexAutoStart === "boolean") {
           config.codexAutoStart = body.codexAutoStart;
         }
+        if (typeof body.replayRefusalRetryable === "boolean") config.replayRefusalRetryable = body.replayRefusalRetryable;
         if (body.streamMode !== undefined) {
           if (body.streamMode === "auto") {
             deleteConfigTopLevelKey(config, "streamMode");
@@ -835,6 +844,7 @@ async function handleConfigRoutesImpl(ctx: ManagementContext): Promise<Response 
         }
         pickerIsEnabled = codexAccountPickerEnabled(config);
         (deps.saveConfigPreservingClaudeCode ?? saveConfigPreservingClaudeCode)(config);
+        setReplayRefusalRetryable(config.replayRefusalRetryable === true);
         authlessIsEnabled = config.codexDesktopAuthless === true;
         reserveIsEnabled = isCodexReserveEnabled(config);
         reserveChanged = reserveWasEnabled !== reserveIsEnabled;
@@ -897,6 +907,15 @@ async function handleConfigRoutesImpl(ctx: ManagementContext): Promise<Response 
           config.codexClientCompaction = previousSettings.codexClientCompaction;
         } else deleteConfigTopLevelKey(config, "codexClientCompaction");
         restoreCompactionRouting();
+        if (error instanceof ConfigWritePublishedError) {
+          const published = readConfigFileSnapshot();
+          if (published.diagnostics.source === "file") {
+            const flag = published.diagnostics.config.replayRefusalRetryable;
+            if (flag === undefined) deleteConfigTopLevelKey(config, "replayRefusalRetryable");
+            else config.replayRefusalRetryable = flag;
+          } else restoreReplayRefusalRetryable();
+        } else restoreReplayRefusalRetryable();
+        setReplayRefusalRetryable(config.replayRefusalRetryable === true);
         throw error;
       }
       return null;
@@ -936,6 +955,7 @@ async function handleConfigRoutesImpl(ctx: ManagementContext): Promise<Response 
     return jsonResponse({
       ok: true,
       codexAutoStart: codexAutoStartEnabled(config),
+      replayRefusalRetryable: config.replayRefusalRetryable === true,
       streamMode: config.streamMode ?? "auto",
       appOwnedMemoryBudgetMb: config.appOwnedMemoryBudgetMb ?? 256,
       codexAccountPickerEnabled: pickerIsEnabled,
