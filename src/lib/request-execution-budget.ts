@@ -199,6 +199,9 @@ export interface RequestSendObserver {
 export interface RequestExecutionBudget extends TransientSendBudget {
   readonly explicitSendCeiling?: number;
   readonly physicalStarted?: number;
+  /** Observational native Responses dispatches, independent of spend enforcement. */
+  readonly nativePhysicalDispatches?: number;
+  recordNativePhysicalDispatch?(): void;
   readonly physicalLimit?: number;
   readonly spendEnforced?: boolean;
   /** True when physical admission owns this budget's root workflow accounting. */
@@ -284,6 +287,7 @@ let logicalRequestSeq = 0;
 interface SharedSendLedger {
   spent: number;
   physicalStarted: number;
+  nativePhysicalDispatches: number;
   explicitPhysicalStarted: number;
   physicalLimit?: number;
   explicitSendCeiling?: number;
@@ -636,6 +640,8 @@ function createRequestExecutionBudgetWithLedger(
   const budget: RequestExecutionBudget = {
     get explicitSendCeiling() { return counter.explicitSendCeiling; },
     get physicalStarted(): number { return counter.physicalStarted; },
+    get nativePhysicalDispatches(): number { return counter.nativePhysicalDispatches; },
+    recordNativePhysicalDispatch() { counter.nativePhysicalDispatches++; },
     get physicalLimit(): number | undefined {
       const limit = recovery?.physicalLimit ?? counter.physicalLimit;
       return limit === undefined ? undefined : clampSendCeiling(limit) + counter.explicitPhysicalStarted;
@@ -909,6 +915,7 @@ export function createRequestExecutionBudget(
   return createRequestExecutionBudgetWithLedger(policy, logicalRequestId, {
     spent: 0,
     physicalStarted: 0,
+    nativePhysicalDispatches: 0,
     explicitPhysicalStarted: 0,
     pendingExternalSends: new Set(),
     claimAmbiguousResend: grant.claimAmbiguousResend,
@@ -1021,6 +1028,7 @@ function ledgerFor(parent: RequestExecutionBudget): SharedSendLedger {
     recoveryOwner: parent,
     pendingExternalSends,
     physicalStarted: 0,
+    nativePhysicalDispatches: 0,
     explicitPhysicalStarted: 0,
     // Asked of the parent rather than counted here. A local counter is a SECOND grant: two
     // scopes derived from one bridged parent, or one scope beside the parent it was derived

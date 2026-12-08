@@ -268,6 +268,7 @@ export async function preparePassthroughExchange(
     | "initialSendAllowance"
     | "noteInitialDispatch"
     | "adapterSendBudget"
+    | "telemetryBudget"
   >,
 ) {
   const { config, logCtx, options, req } = requestContext;
@@ -751,8 +752,8 @@ export async function preparePassthroughExchange(
     const transientSendPolicy = () => transientRetryPolicyFor(route.provider);
     const transientRecoveryOptions = () => isCanonicalOpenAiForwardProvider(route.provider) ? {
       retryTelemetry: {
-        logicalRequestId: logCtx.logicalRequestId ?? logCtx.executionBudget?.logicalRequestId,
-        physicalStarted: () => logCtx.executionBudget?.physicalStarted,
+        logicalRequestId: sendBudgetState.telemetryBudget?.logicalRequestId,
+        physicalStarted: () => sendBudgetState.telemetryBudget?.nativePhysicalDispatches,
       },
       ...(!options.comboAttempt && transientSendPolicy() !== null
         && route.provider.transientRetryOn5xx?.waitForRecovery === true
@@ -775,7 +776,13 @@ export async function preparePassthroughExchange(
       parsed,
       currentRequest: () => request,
     });
-    const recordPhysicalSend = replayGuard.sendHandler;
+    const observeNativeDispatch = () => {
+      if (isCanonicalOpenAiForwardProvider(route.provider)) sendBudgetState.telemetryBudget?.recordNativePhysicalDispatch?.();
+    };
+    const recordPhysicalSend = (next?: () => void) => replayGuard.sendHandler(() => {
+      next?.();
+      observeNativeDispatch();
+    });
     /**
      * The operator's replacement grant for THIS logical request.
      *
@@ -1005,7 +1012,11 @@ export async function preparePassthroughExchange(
     // #6969: Subscription sends hold empty lifecycle frames so a pre-output refusal reaches the ladder below.
     const preOutputRefusals = new PoolPreOutputRefusals();
     const preOutputRefusalHold = () => subscriptionPreOutputRefusalHold(admissionState.authCtx, route.provider, connectMs, options.comboAttempt);
-    const onContinuationDispatch = createNativeContinuationDispatch(sendBudgetState, logCtx);
+    const claimContinuationDispatch = createNativeContinuationDispatch(sendBudgetState, logCtx);
+    const onContinuationDispatch: typeof claimContinuationDispatch = frame => {
+      claimContinuationDispatch(frame);
+      observeNativeDispatch();
+    };
     try {
       // Transient-5xx pre-stream retry (devlog/_plan/260716_claudecode_hardening/010):
       // the ChatGPT backend emits transient 502/520s that an immediate retry absorbs.
@@ -1683,6 +1694,7 @@ export async function preparePassthroughExchange(
           onPhysicalSend: (retryRequest, body) => {
             sendBudgetState.noteTargetSends(1);
             replayGuard.record(retryRequest, body);
+            observeNativeDispatch();
           },
           onResponse: (response, retryAuthCtx, retryRequest) => {
             adoptCodexWsStage(response, logCtx);
