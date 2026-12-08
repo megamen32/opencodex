@@ -130,6 +130,7 @@ import { streamingContextOverflowResponse } from "./context-overflow";
 import {
   SendBudgetExhaustedError, errorDestinationLabel,
   fetchWithTransientRetry,
+  EXTENDED_RETRY_AFTER_CEILING_MS,
   applyUpstreamRecoveryInit,
   isNonReplayableResponse,
   isConnectionResetError,
@@ -748,6 +749,15 @@ export async function preparePassthroughExchange(
     const connectMs = resolveConnectTimeoutMs(config.connectTimeoutMs, { localUpstream: isLocalUpstream(route.provider.baseUrl) });
     // Each leg re-reads the live provider policy and remaining physical sends.
     const transientSendPolicy = () => transientRetryPolicyFor(route.provider);
+    const transientRecoveryOptions = () => isCanonicalOpenAiForwardProvider(route.provider) ? {
+      retryTelemetry: {
+        logicalRequestId: logCtx.logicalRequestId ?? logCtx.executionBudget?.logicalRequestId,
+        physicalStarted: () => logCtx.executionBudget?.physicalStarted,
+      },
+      ...(!options.comboAttempt && transientSendPolicy() !== null
+        && route.provider.transientRetryOn5xx?.waitForRecovery === true
+        ? { retryAfterCeilingMs: EXTENDED_RETRY_AFTER_CEILING_MS } : {}),
+    } : {};
     const { compactHandoffSendCeiling } = sendBudgetState;
     const reserveRetrySpend = () => sendBudgetState.adapterSendBudget?.spendEnforced === true
       && (compactHandoffSendCeiling !== undefined || isCanonicalOpenAiForwardProvider(route.provider) && transientSendPolicy() !== null);
@@ -1035,7 +1045,7 @@ export async function preparePassthroughExchange(
             // retry wrapper replaces — proves the host was reached (#914 review).
             .then(adoptObservedResponse).then(preOutputRefusals.observe);
         },
-        { abortSignal: upstream.signal, label: safeHostLabel(request.url), destination: errorDestinationLabel(request.url),
+        { ...transientRecoveryOptions(), abortSignal: upstream.signal, label: safeHostLabel(request.url), destination: errorDestinationLabel(request.url),
           attempts: sendBudgetState.initialSendAllowance(transientSendAttempts()),
           reserveRetrySpend,
           onSendsConsumed: initialAccounting.report,
@@ -1115,7 +1125,7 @@ export async function preparePassthroughExchange(
             beforeDispatch: isCanonicalOpenAiForwardProvider(route.provider)
               ? createCodexAuthDispatchGuard(admissionState.authCtx, options.codexAuthPolicy ?? config, route.modelId, options.admission, options.visionDescribeTerminal === true) : undefined,
           }), route.provider.authMode === "forward").then(adoptObservedResponse),
-        { abortSignal: upstream.signal, label: safeHostLabel(request.url), destination: errorDestinationLabel(request.url),
+        { ...transientRecoveryOptions(), abortSignal: upstream.signal, label: safeHostLabel(request.url), destination: errorDestinationLabel(request.url),
           attempts: remainingTransientSendBudget(transientSendAttempts()),
           reserveRetrySpend, retryFrom, onSendsConsumed: accounting.report, claimAmbiguousResend: claimPreHeaderResend },
       );
@@ -1210,7 +1220,7 @@ export async function preparePassthroughExchange(
               route.provider.authMode === "forward")
               .then(adoptObservedResponse);
           },
-          { abortSignal: upstream.signal, label: safeHostLabel(request.url), destination: errorDestinationLabel(request.url), attempts: allowance.attempts,
+          { ...transientRecoveryOptions(), abortSignal: upstream.signal, label: safeHostLabel(request.url), destination: errorDestinationLabel(request.url), attempts: allowance.attempts,
             reserveRetrySpend, retryFrom: reserveRetrySpend() ? preserveFailureResponse : undefined, onSendsConsumed: recoveryAccounting.report,
             claimAmbiguousResend: recovery === "empty-completion" ? undefined : claimPreHeaderResend },
         );
@@ -1577,7 +1587,7 @@ export async function preparePassthroughExchange(
               route.provider.authMode === "forward")
               .then(adoptObservedResponse);
           },
-          { abortSignal: upstream.signal, label: safeHostLabel(request.url), destination: errorDestinationLabel(request.url), attempts: remainingTransientSendBudget(transientSendAttempts()),
+          { ...transientRecoveryOptions(), abortSignal: upstream.signal, label: safeHostLabel(request.url), destination: errorDestinationLabel(request.url), attempts: remainingTransientSendBudget(transientSendAttempts()),
             reserveRetrySpend, retryFrom, onSendsConsumed: failoverAccounting.report, claimAmbiguousResend: claimPreHeaderResend },
         );
       } catch (err) {

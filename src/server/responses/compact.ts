@@ -116,6 +116,7 @@ import {
 import {
   fetchWithResetRetry,
   fetchWithTransientRetry,
+  EXTENDED_RETRY_AFTER_CEILING_MS,
   applyUpstreamRecoveryInit,
   isNonReplayableResponse,
   retainPacedRetryResponse,
@@ -1307,6 +1308,15 @@ export async function handleResponsesCompact(
       const beforeSend = reporter.beforeSend;
       if (enteredWithConfiguredSend && beforeSend) reporter.beforeSend = () => beforeSend(true);
       return fetchWithTransientRetry(doFetch, {
+          ...(isCanonicalOpenAiForwardProvider(sendProvider) ? {
+            retryTelemetry: {
+              logicalRequestId: logCtx.logicalRequestId ?? sendBudget.logicalRequestId,
+              physicalStarted: () => sendBudget.physicalStarted,
+            },
+            ...(transientRetryPolicyFor(sendProvider) !== null
+              && sendProvider.transientRetryOn5xx?.waitForRecovery === true
+              ? { retryAfterCeilingMs: EXTENDED_RETRY_AFTER_CEILING_MS } : {}),
+          } : {}),
           abortSignal: req.signal,
           label: safeHostLabel(compactUrl), destination: errorDestinationLabel(compactUrl),
           // Key auth and opted-in canonical ChatGPT use the configured logical-request total,
