@@ -1393,6 +1393,8 @@ export interface OcxConfig extends OcxLinkHomeConfig, CodexAccountLoginConfig {
    * Codex retries 5xx but never 429; enabling this accepts a possible duplicate inference.
    */
   replayRefusalRetryable?: boolean;
+  /** Passive native Codex WS concurrency observations; never changes admission. */
+  adaptiveConcurrencyShadow?: boolean;
   /** Optional lossy shortening of historical native Codex images/tool text. */
   upstreamHistorySlim?: "off" | "codex";
   /**
