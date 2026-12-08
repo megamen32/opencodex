@@ -44,7 +44,9 @@ export interface WorkspaceProvider {
   /** Whether the proxy fetches the provider's live model catalog (default true). */
   liveModels?: boolean;
   /** Optional upstream HTTP version pin. Cursor defaults to HTTP/2 when omitted. */
-  transientRetryOn5xx?: { enabled?: boolean; attempts?: number };
+  transientRetryOn5xx?: { enabled?: boolean; attempts?: number; holdMaxMs?: number; waitForRecovery?: boolean };
+  retryOn429?: { enabled?: boolean; attempts?: number; intervalMs?: number; maxIntervalMs?: number; respectRetryAfter?: boolean };
+  retryOnReset?: { enabled?: boolean; replacements?: number };
   upstreamHttpVersion?: "auto" | "http1.1" | "h1" | "http2" | "h2";
   authMode?: "key" | "forward" | "oauth" | "local" | string;
   googleMode?: "ai-studio" | "vertex" | "cloud-code-assist";

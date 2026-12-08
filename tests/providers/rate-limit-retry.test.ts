@@ -15,7 +15,7 @@ describe("rateLimitRetryPolicyFor", () => {
     expect(rateLimitRetryPolicyFor({ retryOn429: { enabled: false } } as OcxProviderConfig)).toBeNull();
   });
 
-  test("null for OAuth, forward, local, and unknown auth modes (fail closed)", () => {
+  test("allows explicit retries for canonical ChatGPT forward auth only", () => {
     expect(rateLimitRetryPolicyFor({
       authMode: "oauth",
       retryOn429: {},
@@ -23,6 +23,18 @@ describe("rateLimitRetryPolicyFor", () => {
     expect(rateLimitRetryPolicyFor({
       authMode: "forward",
       retryOn429: {},
+    } as OcxProviderConfig)).toBeNull();
+    expect(rateLimitRetryPolicyFor({
+      authMode: "forward",
+      adapter: "openai-responses",
+      baseUrl: "https://chatgpt.com/backend-api/codex",
+      retryOn429: { attempts: 10 },
+    } as OcxProviderConfig)).toMatchObject({ enabled: true, attempts: 10 });
+    expect(rateLimitRetryPolicyFor({
+      authMode: "forward",
+      adapter: "openai-responses",
+      baseUrl: "https://relay.example.test/v1",
+      retryOn429: { attempts: 10 },
     } as OcxProviderConfig)).toBeNull();
     expect(rateLimitRetryPolicyFor({
       authMode: "local",

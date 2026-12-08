@@ -36,6 +36,19 @@ test("ChatGPT settings display retries and save total sends including the first"
   }
 });
 
+test("ChatGPT settings preserve and patch the pre-output hold window", () => {
+  const saved = provider({ name: "openai", transientRetryOn5xx: { attempts: 3, holdMaxMs: 90_000 } });
+  const baseline = providerSettingsDraftFromItem(saved);
+  expect(baseline.subscriptionRetryHoldMs).toBe("90000");
+  const draft = { ...baseline, subscriptionRetryHoldMs: "60000" };
+  expect(providerSettingsDeltaPatch(draft, baseline, saved, saved.baseUrl).patch)
+    .toEqual({ transientRetryOn5xx: { attempts: 3, holdMaxMs: 60000 } });
+
+  const cleared = { ...baseline, subscriptionRetryHoldMs: "" };
+  expect(providerSettingsDeltaPatch(cleared, baseline, saved, saved.baseUrl).patch)
+    .toEqual({ transientRetryOn5xx: { attempts: 3 } });
+});
+
 test("ChatGPT drafts display the default until an enabled send total is configured", () => {
   for (const transientRetryOn5xx of [undefined, {}, { enabled: true }, { enabled: false, attempts: 4 }]) {
     const saved = provider({ name: "openai", transientRetryOn5xx });
@@ -142,4 +155,28 @@ test("JSON merge keeps prototype-named keys as own data and labels drop composit
   expect(Object.hasOwn(merged.value as object, "__proto__")).toBe(true);
   expect(({} as { polluted?: boolean }).polluted).toBeUndefined();
   expect(providerDraftTargetLabel("https://hub.example\u0000key-material")).toBe("https://hub.example");
+});
+
+test("ChatGPT retry policy persists all changed settings without losing existing fields", () => {
+  const saved = provider({
+    name: "openai",
+    transientRetryOn5xx: { enabled: true, attempts: 10, holdMaxMs: 45000 },
+    retryOn429: { enabled: true, attempts: 10, respectRetryAfter: true },
+    retryOnReset: { enabled: true, replacements: 2 },
+  });
+  const baseline = providerSettingsDraftFromItem(saved);
+  expect(baseline.subscriptionRetries).toBe("9");
+  expect(baseline.rateLimitRetry.attempts).toBe("10");
+  expect(baseline.resetRetries).toBe("2");
+  const draft = {
+    ...baseline, subscriptionRetries: "999", waitForRecovery: true,
+    rateLimitRetry: { ...baseline.rateLimitRetry, intervalMs: "10000", maxIntervalMs: "600000" },
+    resetRetries: "",
+  };
+  expect(providerSettingsFieldsDirty(draft, saved)).toBe(true);
+  expect(providerSettingsDeltaPatch(draft, baseline, saved, saved.baseUrl).patch).toEqual({
+    transientRetryOn5xx: { enabled: true, attempts: 1000, holdMaxMs: 45000, waitForRecovery: true },
+    retryOn429: { enabled: true, attempts: 10, intervalMs: 10000, maxIntervalMs: 600000, respectRetryAfter: true },
+    retryOnReset: null,
+  });
 });

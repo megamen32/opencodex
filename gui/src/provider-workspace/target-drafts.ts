@@ -42,6 +42,10 @@ export interface ProviderSettingsDraft {
   preserveReasoningReplay: boolean;
   liveModels: boolean;
   subscriptionRetries: string;
+  subscriptionRetryHoldMs: string;
+  waitForRecovery: boolean;
+  rateLimitRetry: { enabled: boolean; attempts: string; intervalMs: string; maxIntervalMs: string; respectRetryAfter: boolean };
+  resetRetries: string;
   cursorHttpVersion: "http2" | "http1.1";
   pacingEnabled: boolean;
   keyPacing: ProviderSettingsKeyPacing;
@@ -157,6 +161,25 @@ function subscriptionRetries(item: WorkspaceItem): string {
   return String(policy.attempts - 1);
 }
 
+function subscriptionRetryHoldMs(item: WorkspaceItem): string {
+  const value = item.transientRetryOn5xx?.holdMaxMs;
+  return value === undefined ? "" : String(value);
+}
+
+function rateLimitRetryDraft(item: WorkspaceItem): ProviderSettingsDraft["rateLimitRetry"] {
+  const p = item.retryOn429;
+  return {
+    enabled: p !== undefined && p.enabled !== false,
+    attempts: String(p?.attempts ?? 3),
+    intervalMs: String(p?.intervalMs ?? 5000),
+    maxIntervalMs: String(p?.maxIntervalMs ?? 60000),
+    respectRetryAfter: p?.respectRetryAfter !== false,
+  };
+}
+function resetRetriesDraft(item: WorkspaceItem): string {
+  return item.retryOnReset && item.retryOnReset.enabled !== false ? String(item.retryOnReset.replacements ?? 1) : "";
+}
+
 export function providerSettingsDraftFromItem(item: WorkspaceItem): ProviderSettingsDraft {
   const liveModelDiscoverySupported = providerSupportsLiveModelDiscovery(item.name, item);
   return {
@@ -172,6 +195,10 @@ export function providerSettingsDraftFromItem(item: WorkspaceItem): ProviderSett
     preserveReasoningReplay: item.preserveResponsesReasoningContent === true,
     liveModels: liveModelDiscoverySupported ? item.liveModels !== false : false,
     subscriptionRetries: subscriptionRetries(item),
+    subscriptionRetryHoldMs: subscriptionRetryHoldMs(item),
+    waitForRecovery: item.transientRetryOn5xx?.waitForRecovery === true && item.transientRetryOn5xx.enabled !== false,
+    rateLimitRetry: rateLimitRetryDraft(item),
+    resetRetries: resetRetriesDraft(item),
     cursorHttpVersion: effectiveCursorHttpVersion(item.upstreamHttpVersion),
     pacingEnabled: item.requestPacing?.enabled === true,
     keyPacing: {
@@ -317,7 +344,11 @@ export function providerSettingsFieldsDirty(draft: ProviderSettingsDraft, saved:
     || draft.note.trim() !== (saved.note ?? "")
     || draft.allowPrivateNetwork !== (saved.allowPrivateNetwork ?? false)
     || draft.liveModels !== savedLiveModels
-    || (saved.name === "openai" && draft.subscriptionRetries !== subscriptionRetries(saved))
+    || (saved.name === "openai" && (draft.subscriptionRetries !== subscriptionRetries(saved)
+      || draft.subscriptionRetryHoldMs !== subscriptionRetryHoldMs(saved)
+      || draft.waitForRecovery !== (saved.transientRetryOn5xx?.waitForRecovery === true && saved.transientRetryOn5xx.enabled !== false)
+      || providerSettingsValueSignature(draft.rateLimitRetry) !== providerSettingsValueSignature(rateLimitRetryDraft(saved))
+      || draft.resetRetries !== resetRetriesDraft(saved)))
     || (adapter === "cursor" && draft.cursorHttpVersion !== savedCursorHttpVersion);
 }
 
@@ -363,8 +394,41 @@ export function providerSettingsDeltaPatch(
   if (supportsReasoningReplay && draft.preserveReasoningReplay !== baseline.preserveReasoningReplay) {
     patch.preserveResponsesReasoningContent = draft.preserveReasoningReplay;
   }
-  if (saved.name === "openai" && draft.subscriptionRetries !== baseline.subscriptionRetries) {
-    patch.transientRetryOn5xx = draft.subscriptionRetries === "" ? null : { attempts: Number(draft.subscriptionRetries) + 1 };
+  if (saved.name === "openai") {
+    if (draft.subscriptionRetries !== baseline.subscriptionRetries
+      || draft.subscriptionRetryHoldMs !== baseline.subscriptionRetryHoldMs
+      || draft.waitForRecovery !== baseline.waitForRecovery) {
+      const policy = { ...(saved.transientRetryOn5xx ?? {}) };
+      if (draft.subscriptionRetries !== baseline.subscriptionRetries) {
+        if (draft.subscriptionRetries === "") {
+          delete policy.attempts;
+          delete policy.enabled;
+        } else {
+          policy.attempts = Number(draft.subscriptionRetries) + 1;
+          if (policy.enabled === false) policy.enabled = true;
+        }
+      }
+      if (draft.subscriptionRetryHoldMs !== baseline.subscriptionRetryHoldMs) {
+        delete policy.holdMaxMs;
+        if (draft.subscriptionRetryHoldMs !== "") policy.holdMaxMs = Number(draft.subscriptionRetryHoldMs);
+      }
+      if (draft.waitForRecovery !== baseline.waitForRecovery) {
+        if (draft.waitForRecovery) {
+          policy.waitForRecovery = true;
+          if (policy.enabled === false) policy.enabled = true;
+        } else delete policy.waitForRecovery;
+      }
+      patch.transientRetryOn5xx = Object.keys(policy).length ? policy : null;
+    }
+    if (providerSettingsValueSignature(draft.rateLimitRetry) !== providerSettingsValueSignature(baseline.rateLimitRetry)) {
+      const p = draft.rateLimitRetry;
+      patch.retryOn429 = { enabled: p.enabled, attempts: Number(p.attempts),
+        intervalMs: Number(p.intervalMs), maxIntervalMs: Number(p.maxIntervalMs),
+        respectRetryAfter: p.respectRetryAfter };
+    }
+    if (draft.resetRetries !== baseline.resetRetries) {
+      patch.retryOnReset = draft.resetRetries === "" ? null : { enabled: true, replacements: Number(draft.resetRetries) };
+    }
   }
   if (adapter === "cursor" && draft.cursorHttpVersion !== baseline.cursorHttpVersion) {
     patch.upstreamHttpVersion = draft.cursorHttpVersion === "http1.1" ? "http1.1" : null;
@@ -406,6 +470,10 @@ export function rebaseProviderSettingsDraft(
     preserveReasoningReplay: pick("preserveReasoningReplay"),
     liveModels: pick("liveModels"),
     subscriptionRetries: pick("subscriptionRetries"),
+    subscriptionRetryHoldMs: pick("subscriptionRetryHoldMs"),
+    waitForRecovery: pick("waitForRecovery"),
+    rateLimitRetry: pick("rateLimitRetry"),
+    resetRetries: pick("resetRetries"),
     cursorHttpVersion: pick("cursorHttpVersion"),
     pacingEnabled: pick("pacingEnabled"),
     keyPacing: pick("keyPacing"),

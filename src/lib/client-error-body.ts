@@ -166,6 +166,13 @@ const proxyPresentations = new WeakMap<object, ProxyErrorPresentation>();
 export function proxyErrorPresentation(value: object): ProxyErrorPresentation | undefined { return proxyPresentations.get(value); }
 export function markProxyError<T extends object>(value: T, presentation?: ProxyErrorPresentation): T {
   proxyErrors.add(value);
+  // Diagnostic (fork): a 429 this proxy made itself must name its origin in the service log,
+  // because the usage row cannot tell a local refusal from a provider rate limit.
+  if (value instanceof Response && value.status === 429) {
+    void value.clone().text().then(body => {
+      console.warn(`[ocx-local-429] presentation=${presentation ?? "none"} status=${value.status} retry-after=${value.headers.get("retry-after") ?? "-"} body=${body.slice(0, 400)}`);
+    }, () => undefined);
+  }
   if (presentation !== undefined) proxyPresentations.set(value, presentation);
   return value;
 }

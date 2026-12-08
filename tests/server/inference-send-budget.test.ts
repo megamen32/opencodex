@@ -229,3 +229,18 @@ test("checking an unconfigured ingress budget does not open its journal", async 
   expect(existsSync(join(home, "spend-ledger.salt"))).toBe(false);
   expect(existsSync(join(home, "spend-ledger.jsonl"))).toBe(false);
 });
+
+test("native retry telemetry uses the ingress holder and its live physical count", () => {
+  const budget = createRequestExecutionBudget();
+  const { owner, dispose } = budgetOwner(budget);
+  try {
+    expect(owner.telemetryBudget).toBe(budget);
+    expect(owner.telemetryBudget?.logicalRequestId).toBe(budget.logicalRequestId);
+    expect(budget.spendEnforced).toBe(false);
+    expect(owner.telemetryBudget?.nativePhysicalDispatches).toBe(0);
+    budget.recordNativePhysicalDispatch?.();
+    deriveRequestExecutionBudget(budget, budget.policy).recordNativePhysicalDispatch?.();
+    expect(owner.telemetryBudget?.nativePhysicalDispatches).toBe(2);
+    expect(budget.physicalStarted).toBe(0);
+  } finally { dispose(); }
+});

@@ -940,6 +940,7 @@ export function providerManagementConfigError(
     // sends recover, not what the canonical forward seed is. Validated below
     // (retryOnResetPolicyConfigError).
     delete canonicalCandidate.retryOnReset;
+    delete canonicalCandidate.retryOn429;
     delete canonicalCandidate.transientRetryOn5xx;
     // Validated account eligibility policy is independent of the canonical transport.
     delete canonicalCandidate.accountAutoPause;

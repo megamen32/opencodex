@@ -4,6 +4,7 @@ import {
   SendBudgetExhaustedError,
   fetchWithResetRetry,
   fetchWithTransientRetry,
+  EXTENDED_RETRY_AFTER_CEILING_MS,
   isConnectionResetError,
   isNonReplayableResponse,
   isReplayRefusalResponse,
@@ -50,6 +51,8 @@ describe("isConnectionResetError", () => {
     // Message-only match (no code property).
     expect(isConnectionResetError(new Error("The socket connection was closed unexpectedly."))).toBe(true);
     expect(isConnectionResetError(new Error("read: connection reset by peer"))).toBe(true);
+    expect(isConnectionResetError(new Error("The connection was closed."))).toBe(true);
+    expect(isConnectionResetError(new Error("the connection was closed unexpectedly"))).toBe(false);
 
     expect(isConnectionResetError(new DOMException("Timeout elapsed", "TimeoutError"))).toBe(false);
     expect(isConnectionResetError(new DOMException("The operation was aborted", "AbortError"))).toBe(false);
@@ -1005,3 +1008,72 @@ for (const [value, expected] of [["provider/model-v1", "provider/model-v1"], ["c
     expect(clientFacingModelText({} as never)).toBe("the requested model");
   });
 }
+
+describe("extended native retry-after telemetry", () => {
+  const readEvents = (spy: ReturnType<typeof spyOn>) => spy.mock.calls
+    .map(call => call[0])
+    .filter((line): line is string => typeof line === "string" && line.startsWith("[ocx-retry-telemetry] "))
+    .map(line => JSON.parse(line.slice("[ocx-retry-telemetry] ".length)));
+
+  test("370 second instruction parks the request and cancellation ends it without another send", async () => {
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    warnSpies.push(warn);
+    const controller = new AbortController();
+    const { calls, doFetch } = mockDoFetch([
+      new Response("overloaded", { status: 503, headers: { "retry-after": "370" } }),
+      new Response("fine", { status: 200 }),
+    ]);
+    const pending = fetchWithTransientRetry(doFetch, {
+      attempts: 1000, retryAfterCeilingMs: EXTENDED_RETRY_AFTER_CEILING_MS,
+      retryTelemetry: { logicalRequestId: "lr-test-1", physicalStarted: () => calls.length },
+      abortSignal: controller.signal,
+    });
+    setTimeout(() => controller.abort(new DOMException("cancel parked request", "AbortError")), 30);
+    await expect(pending).rejects.toThrow("cancel parked request");
+    expect(calls.length).toBe(1);
+    const [instruction, cycle] = readEvents(warn);
+    expect(instruction).toMatchObject({ event: "retry-after", retryAfterMs: 370000,
+      scheduledWaitMs: 370000, ceilingMs: 600000, decision: "wait" });
+    expect(cycle).toMatchObject({ event: "cycle", logicalRequestId: "lr-test-1",
+      stopReason: "cancelled", sendsConsumed: 1, retryCount: 0, physicalSendsSoFar: 1 });
+    expect(cycle.waitedMs).toBeGreaterThan(0);
+  });
+
+  test("601 second instruction is returned intact and recorded instead of retried early", async () => {
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    warnSpies.push(warn);
+    const first = new Response("overloaded", { status: 503, headers: { "retry-after": "601" } });
+    const { calls, doFetch } = mockDoFetch([first]);
+    const res = await fetchWithTransientRetry(doFetch, {
+      attempts: 1000, retryAfterCeilingMs: EXTENDED_RETRY_AFTER_CEILING_MS,
+      retryTelemetry: {},
+    });
+    expect(res).toBe(first);
+    expect(res.headers.get("retry-after")).toBe("601");
+    expect(await res.text()).toBe("overloaded");
+    expect(calls.length).toBe(1);
+    const [instruction, cycle] = readEvents(warn);
+    expect(instruction).toMatchObject({ event: "retry-after", retryAfterMs: 601000, decision: "retry-after-ceiling" });
+    expect(cycle).toMatchObject({ event: "cycle", stopReason: "retry-after-ceiling", status: 503, sendsConsumed: 1, waitedMs: 0 });
+  });
+
+  test("recovery telemetry records actual wait and upstream sends, not a completed task", async () => {
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    warnSpies.push(warn);
+    const { calls, doFetch } = mockDoFetch([
+      new Response("overloaded", { status: 503, headers: { "retry-after": "1" } }),
+      new Response("fine", { status: 200 }),
+    ]);
+    const res = await fetchWithTransientRetry(doFetch, {
+      attempts: 1000, retryAfterCeilingMs: EXTENDED_RETRY_AFTER_CEILING_MS,
+      retryTelemetry: { logicalRequestId: "lr-test-2", physicalStarted: () => calls.length },
+    });
+    expect(res.status).toBe(200);
+    expect(calls.length).toBe(2);
+    const [instruction, cycle] = readEvents(warn);
+    expect(instruction).toMatchObject({ retryAfterMs: 1000, decision: "wait", scheduledWaitMs: 1000 });
+    expect(cycle).toMatchObject({ event: "cycle", stopReason: "recovered-headers", sendsConsumed: 2,
+      retryCount: 1, physicalSendsSoFar: 2, status: 200 });
+    expect(cycle.waitedMs).toBeGreaterThanOrEqual(980);
+  });
+});

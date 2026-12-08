@@ -101,7 +101,7 @@ import {
 import { CODEX_RESERVE_HELPER_UNSUPPORTED_MESSAGE, isCodexReserveHelperUnsupported, isCodexReserveRequestEligible } from "./loopback-target";
 import type { DataPlaneAdmission } from "../server/auth-cors";
 import { getMainReserveAuthorization, isMainReserveAuthorizationLive, nativeUserIdClaims, type MainReserveAuthorization } from "./reserve-availability";
-import { UpstreamRetryEvidenceError } from "../lib/upstream-retry";
+import { UpstreamRetryEvidenceError, sleepWithAbort } from "../lib/upstream-retry";
 import { CODEX_MAIN_DUPLICATE_ACTION, configuredCodexMainDuplicate } from "./collision-identity";
 import { AgentAssertionUnsupportedError, authorizationCredential, hasAgentAssertionAuthorization } from "../lib/authorization-scheme";
 
@@ -979,6 +979,8 @@ export interface ResolveCodexAuthContextOptions {
   signal?: AbortSignal;
   /** Test seam: overrides the bounded startup policy-binding wait before the hard-lock fence. */
   mainAccountPolicyBindingWaitMs?: number;
+  /** Wait at the initial pre-dispatch local recovery gate only. */
+  waitForRecovery?: boolean;
   primeCodexPoolQuotas?: (config: OcxConfig, reason: string) => Promise<void>;
   /** Test seam for account-gated native model discovery. */
   resolveCodexModelEntitlements?: typeof resolveCodexModelEntitlements;
@@ -1065,16 +1067,35 @@ export async function resolveCodexAuthContext(
   mode: CodexAccountMode,
   options: ResolveCodexAuthContextOptions = {},
 ): Promise<CodexAuthContext> {
-  try {
-    return await resolveCodexAuthContextWithHint(headers, config, mode, options);
-  } catch (error) {
-    // #8113: a refusal resting on a reading older than 60 s first gets one fresh WHAM read, so a
-    // reset redeemed outside OpenCodex lifts the lock now instead of at the next paced recovery.
-    if (!(error instanceof CodexMainAccountHardLockError)) throw error;
-    const { refreshMainHardLockBeforeRefusal } = await import("./auth-api/main-hard-lock-refusal-read");
-    if (!await refreshMainHardLockBeforeRefusal(config, options.codexAuthPolicy ?? config, options.signal,
-      callerOwnedMainRefusal(headers, mode, options))) throw error;
-    return await resolveCodexAuthContextWithHint(headers, config, mode, options);
+  return await waitForCodexRecovery(async () => {
+    try {
+      return await resolveCodexAuthContextWithHint(headers, config, mode, options);
+    } catch (error) {
+      // #8113: a refusal resting on a reading older than 60 s first gets one fresh WHAM read.
+      if (!(error instanceof CodexMainAccountHardLockError)) throw error;
+      const { refreshMainHardLockBeforeRefusal } = await import("./auth-api/main-hard-lock-refusal-read");
+      if (!await refreshMainHardLockBeforeRefusal(config, options.codexAuthPolicy ?? config, options.signal,
+        callerOwnedMainRefusal(headers, mode, options))) throw error;
+      return await resolveCodexAuthContextWithHint(headers, config, mode, options);
+    }
+  }, () => options.waitForRecovery === true
+    && config.providers.openai?.transientRetryOn5xx?.enabled !== false
+    && config.providers.openai?.transientRetryOn5xx?.waitForRecovery === true, options.signal);
+}
+
+/** The resolver refused before dispatch. Do not consume a physical retry or lift the gate. */
+export async function waitForCodexRecovery<T>(
+  resolve: () => Promise<T>, enabled: () => boolean, signal?: AbortSignal,
+  wait: typeof sleepWithAbort = sleepWithAbort,
+): Promise<T> {
+  for (;;) {
+    if (signal?.aborted) throw signal.reason ?? new DOMException("Aborted", "AbortError");
+    try {
+      return await resolve();
+    } catch (error) {
+      if (!(error instanceof CodexRecoveryWithheldError) || !signal || !enabled()) throw error;
+      await wait(Math.max(1000, error.cooldownUntil - Date.now()) + Math.floor(Math.random() * 500), signal);
+    }
   }
 }
 

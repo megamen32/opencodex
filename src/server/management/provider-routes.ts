@@ -932,6 +932,8 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
       omitReasoningEffortWithToolsModels: p.omitReasoningEffortWithToolsModels,
       upstreamHttpVersion: p.upstreamHttpVersion,
       transientRetryOn5xx: p.transientRetryOn5xx,
+      retryOn429: p.retryOn429,
+      retryOnReset: p.retryOnReset,
       upstreamWebsocket: p.upstreamWebsocket, // Unset keeps upstream WebSocket enabled for canonical OpenAI.
       authMode: p.authMode,
       apiKeyTransport: p.apiKeyTransport,
@@ -1420,6 +1422,13 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
     const canonicalBudgetOnly = name === "openai"
       && keys.length === 1
       && keys[0] === "modelAutoCompactTokenLimits";
+    // Retry-only edits cannot change the already admitted canonical destination.
+    // Keep shape, ownership and canonical-seed validation, but do not require a
+    // fresh DNS lookup merely to change backoff or the number of retries.
+    const canonicalRetryOnly = name === "openai"
+      && isCanonicalOpenAiForwardProvider(config.providers[name]!)
+      && keys.length > 0
+      && keys.every(key => key === "retryOn429" || key === "transientRetryOn5xx" || key === "retryOnReset");
 
     // codexAccountMode keeps its dedicated side-effect path (quota cache clear, thread map
     // clear, pool prime) and is mutually exclusive with every other patch field.
@@ -1517,9 +1526,11 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
         // ordinary PATCH must not reject the very same destination the provider was
         // created with. Loopback, RFC1918, metadata, and mixed dangerous answers still
         // fail closed; nothing else gains the exception.
-        const allowBenchmarkAddresses = name === "openai" && isCanonicalOpenAiForwardProvider(next);
-        const resolvedError = await providerDestinationResolvedError(name, next, { allowBenchmarkAddresses });
-        if (resolvedError) return jsonResponse({ error: resolvedError }, 400);
+        if (!canonicalRetryOnly) {
+          const allowBenchmarkAddresses = name === "openai" && isCanonicalOpenAiForwardProvider(next);
+          const resolvedError = await providerDestinationResolvedError(name, next, { allowBenchmarkAddresses });
+          if (resolvedError) return jsonResponse({ error: resolvedError }, 400);
+        }
       }
       if (decisionDependent()) {
         const validation = validateConfigCandidate({ ...config, providers: { ...config.providers, [name]: next } });

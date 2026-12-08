@@ -41,7 +41,7 @@ export function expandInferenceOAuthSendBudget(budget: TransientSendBudget | und
 
 /** Fund an explicitly configured standalone ChatGPT retry ladder before any send. */
 export function fundChatGptRetryAttempts(budget: TransientSendBudget | undefined, attempts: number): void {
-  if (Number.isInteger(attempts) && attempts > TRANSIENT_RETRY_MAX_ATTEMPTS && attempts <= 10) {
+  if (Number.isInteger(attempts) && attempts > TRANSIENT_RETRY_MAX_ATTEMPTS && attempts <= 1000) {
     expandIngressSendBudget(budget, attempts);
   }
 }

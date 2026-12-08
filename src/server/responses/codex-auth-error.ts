@@ -83,6 +83,14 @@ export function mapCodexAuthContextErrorToResponse(
   if (error instanceof CodexInstallationIdUnavailableError) {
     return markProxyError(formatErrorResponse(503, "server_busy", error.message));
   }
+  // A recovery-window refusal is not exhausted quota: no inference was sent.
+  // Native Codex treats a raw HTTP 429 as terminal. Report the temporary
+  // upstream outage as 503, preserving the limiter's own Retry-After deadline.
+  // The recovery gate still decides when a probe may be sent.
+  if (error instanceof CodexRecoveryWithheldError) {
+    const retryAfter = String(Math.max(1, Math.ceil((error.cooldownUntil - options.now) / 1000)));
+    return markProxyError(formatErrorResponse(503, "server_busy", error.message, { retryAfter }), "recovery");
+  }
   if (error instanceof CodexAccountCooldownError) {
     const response = cooldownErrorResponse(error, options.now, options.accountSelector);
     if (error instanceof CodexMainAccountCreditsOffError || error instanceof CodexPoolAccountCreditsOffError) {
@@ -91,7 +99,6 @@ export function mapCodexAuthContextErrorToResponse(
     // Exact class only (#7850): main hard-lock, credit, Reserve, recovery-withheld and future
     // policy subclasses keep their own retry semantics, including in combo target cooldowns.
     const presentation = error instanceof CodexMainAccountHardLockError ? "hard_lock"
-      : error instanceof CodexRecoveryWithheldError ? "recovery"
       : error instanceof CodexReserveUnavailableError ? undefined
       : options.accountSelector ? "cooldown_pinned" : "cooldown";
     return markProxyError(error.constructor === CodexAccountCooldownError ? markCodexAccountCooldownResponse(response) : response, presentation);

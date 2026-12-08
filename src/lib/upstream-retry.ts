@@ -56,6 +56,22 @@ export function isNonReplayableResponse(response: Response): boolean {
 }
 
 /**
+ * The marker for a gateway status this proxy synthesized from an authoritative upstream refusal
+ * that ended the turn before any output. Such an attempt is slow only because the upstream
+ * queued it; the slow-attempt guard exists for the failed attempt that streamed, so it does
+ * not apply. Replay safety stays the caller's decision, exactly as for any other status.
+ */
+const authoritativePreOutputRefusals = new WeakSet<Response>();
+
+export function markAuthoritativePreOutputRefusal(response: Response): void {
+  authoritativePreOutputRefusals.add(response);
+}
+
+export function isAuthoritativePreOutputRefusal(response: Response): boolean {
+  return authoritativePreOutputRefusals.has(response);
+}
+
+/**
  * The narrower marker: responses this proxy synthesized as a replay refusal.
  *
  * {@link isNonReplayableResponse} answers "must not be sent again", which the WebSocket
@@ -114,6 +130,25 @@ export function isReplayRefusalCode(code: unknown): boolean {
 
 /** Client-facing status for {@link UPSTREAM_RESET_REPLAY_REFUSED_CODE}. */
 export const REPLAY_REFUSED_STATUS = 429;
+/** Retryable client-facing status for the same refusal, used by the opt-in below. */
+export const REPLAY_REFUSED_STATUS_RETRYABLE = 502;
+
+let replayRefusalRetryable = false;
+
+/**
+ * Opt in to answering an ambiguous reset refusal with a retryable 502 instead of 429.
+ *
+ * Codex's client retries 5xx but never 429. The default stays 429 because the request
+ * may already have run upstream; an operator who accepts that duplicate-inference risk
+ * can make the refusal retryable. The proxy's own send/replay guards are unchanged.
+ */
+export function setReplayRefusalRetryable(value: boolean): void {
+  replayRefusalRetryable = value === true;
+}
+
+export function replayRefusedStatus(): number {
+  return replayRefusalRetryable ? REPLAY_REFUSED_STATUS_RETRYABLE : REPLAY_REFUSED_STATUS;
+}
 
 /**
  * The header every surface attaches to a replay refusal, and its only accepted value.
@@ -128,10 +163,14 @@ export const REPLAY_REFUSED_STATUS = 429;
 export const REPLAY_REFUSAL_NO_RETRY_HEADER = "x-should-retry";
 export const REPLAY_REFUSAL_NO_RETRY_VALUE = "false";
 
+export function replayRefusalNoRetryValue(): string {
+  return replayRefusalRetryable ? "true" : REPLAY_REFUSAL_NO_RETRY_VALUE;
+}
+
 /** Spreadable form for the surfaces that build their headers as an object literal. */
-export const REPLAY_REFUSAL_CLIENT_HEADERS: Readonly<Record<string, string>> = Object.freeze({
-  [REPLAY_REFUSAL_NO_RETRY_HEADER]: REPLAY_REFUSAL_NO_RETRY_VALUE,
-});
+export function replayRefusalClientHeaders(): Readonly<Record<string, string>> {
+  return { [REPLAY_REFUSAL_NO_RETRY_HEADER]: replayRefusalNoRetryValue() };
+}
 
 /**
  * Apply the one client-facing retry policy a refusal carries: no wait, and no automatic resend.
@@ -141,6 +180,18 @@ export const REPLAY_REFUSAL_CLIENT_HEADERS: Readonly<Record<string, string>> = O
  * hands a retrying client a turn it may already have run.
  */
 export function applyReplayRefusalClientHeaders(headers: Headers): void {
+  headers.delete("retry-after");
+  headers.set(REPLAY_REFUSAL_NO_RETRY_HEADER, replayRefusalNoRetryValue());
+}
+
+/**
+ * Headers for a deterministic contract error that must never be retried.
+ *
+ * Unlike a replay refusal, this is not an ambiguous transport outcome: another send
+ * cannot change the answer, and must not repeat a hosted effect. It therefore keeps
+ * the terminal x-should-retry value even when replayRefusalRetryable is enabled.
+ */
+export function applyTerminalRefusalClientHeaders(headers: Headers): void {
   headers.delete("retry-after");
   headers.set(REPLAY_REFUSAL_NO_RETRY_HEADER, REPLAY_REFUSAL_NO_RETRY_VALUE);
 }
@@ -267,6 +318,8 @@ export interface RetryBackoffOptions {
 
 /** One minute, matching the same-target 429 ceiling the key-failover path already uses. */
 export const RETRY_AFTER_CEILING_MS = 60_000;
+/** Opt-in native ChatGPT recovery: honor a server instruction for up to ten minutes. */
+export const EXTENDED_RETRY_AFTER_CEILING_MS = 600_000;
 
 export function abortError(signal?: AbortSignal): unknown {
   return signal?.reason ?? new DOMException("The operation was aborted", "AbortError");
@@ -406,8 +459,11 @@ export function isConnectionResetError(err: unknown): boolean {
   const code = (err as { code?: unknown }).code;
   if (code === "ECONNRESET" || code === "EPIPE") return true;
   const msg = err.message.toLowerCase();
+  // Bun reports a retired pooled socket as "The connection was closed."
+  // Callers still decide whether that reset may be replayed.
   return msg.includes("socket connection was closed unexpectedly")
-    || msg.includes("connection reset by peer");
+    || msg.includes("connection reset by peer")
+    || msg.includes("the connection was closed.");
 }
 
 export function retryAfterDelayMs(headers: Headers): number | undefined {
@@ -572,6 +628,8 @@ export interface TransientRetryOptions extends ResetRetryOptions {
   readRetryResponseBody?: PacedRetryBodyReader;
   /** This leg starts with a recovery send. Keep the preceding response until admission. */
   retryFrom?: Response;
+  /** Opt-in operational logs: opaque logical id and the existing shared physical-send counter. */
+  retryTelemetry?: { logicalRequestId?: string; physicalStarted?: () => number | undefined };
   /** Test seam: per-attempt slow budget override (defaults to TRANSIENT_RETRY_SLOW_ATTEMPT_MS). */
   slowAttemptMs?: number;
   /**
@@ -691,8 +749,8 @@ export function replayRefusalResponse(): Response {
     code: UPSTREAM_RESET_REPLAY_REFUSED_CODE,
     message: "The upstream exchange did not complete reliably. The request may already have been processed; automatic replay was stopped.",
   } }), {
-    status: REPLAY_REFUSED_STATUS,
-    headers: { "content-type": "application/json", ...REPLAY_REFUSAL_CLIENT_HEADERS },
+    status: replayRefusedStatus(),
+    headers: { "content-type": "application/json", ...replayRefusalClientHeaders() },
   });
   return retainReplayRefusal(response);
 }
@@ -893,6 +951,27 @@ export async function fetchWithTransientRetry(
   const budget = normalizeSendAttempts(opts.attempts, TRANSIENT_RETRY_MAX_ATTEMPTS);
   const slowAttemptMs = opts.slowAttemptMs ?? TRANSIENT_RETRY_SLOW_ATTEMPT_MS;
   const transientStatuses: number[] = [];
+  const waitDeadlineMs = opts.retryAfterCeilingMs ?? RETRY_AFTER_CEILING_MS;
+  const logicalId = opts.retryTelemetry?.logicalRequestId;
+  const logicalRequestId = typeof logicalId === "string" && /^lr-[a-z0-9]+-[a-z0-9]+$/.test(logicalId)
+    ? logicalId : undefined;
+  let observedTransient = false;
+  let retryCount = 0;
+  let waitedMs = 0;
+  let lastStatus: number | undefined;
+  let stopReason = "error";
+  const telemetry = (event: Record<string, unknown>) => {
+    if (!opts.retryTelemetry) return;
+    console.warn("[ocx-retry-telemetry] " + JSON.stringify({ logicalRequestId, ...event }));
+  };
+  const reportWait = (response: Response, instructedDelay: number | undefined, decision: string, delay?: number) => {
+    // Never print raw headers (they can contain arbitrary origin-controlled strings).
+    if (!response.headers.has("retry-after")) return;
+    telemetry({ event: "retry-after", status: response.status,
+      retryAfterMs: instructedDelay === undefined ? null : Number.isFinite(instructedDelay) ? instructedDelay : "overflow",
+      ceilingMs: waitDeadlineMs, decision, ...(delay === undefined ? {} : { scheduledWaitMs: delay }),
+      sendsConsumed: sent + recovered });
+  };
   // `attempts` is ONE total-send budget shared with the inner reset layer, not a per-layer
   // count. Forwarding it into every `fetchWithResetRetry` made the two multiply: with
   // `attempts: 3` the outer loop ran 3 transient rounds and each round independently retried
@@ -952,48 +1031,50 @@ export async function fetchWithTransientRetry(
       return resumed;
     } } : {}),
   }));
-  for (let attempt = 0; remaining() > 0; attempt++) {
-    // A non-replayable gateway status was settled after the request body had already left
-    // for the origin; retrying it here is the automatic resend the marker exists to forbid.
-    // An upstream that answers with the exact `x-should-retry: false` verdict has said the same
-    // thing about its own failure, so the ladder stops and hands the response back untouched.
-    if (res.ok || !isTransientUpstreamStatus(res.status) || isNonReplayableResponse(res)
-      || res.headers.get(REPLAY_REFUSAL_NO_RETRY_HEADER) === REPLAY_REFUSAL_NO_RETRY_VALUE) return res;
-    if (opts.abortSignal?.aborted || Date.now() - attemptStart > slowAttemptMs) return res;
-    // A 5xx that says the input does not fit is deterministic: resending the same body is
-    // refused the same way, so it goes back for the caller to classify (#8127).
-    if (await isContextOverflowResponse(res, opts.abortSignal)) return res;
-    // Checked before cancelResponseBodyBestEffort so an already-aborted caller never receives
-    // a response whose body we just cancelled.
-    if (opts.abortSignal?.aborted) return res;
-    const instructedDelay = retryAfterDelayMs(res.headers);
-    // The deadline is the CALLER'S, not this module's default. Reading the constant directly
-    // broke it in both directions: a caller with a 30s budget slept the full 45s an upstream
-    // asked for, and a caller that could genuinely wait 120s was handed the error back for a
-    // 90s instruction it was willing to honour.
-    const waitDeadlineMs = opts.retryAfterCeilingMs ?? RETRY_AFTER_CEILING_MS;
-    if (instructedDelay !== undefined && instructedDelay > waitDeadlineMs) {
-      // Honouring the stated wait would park this request past the deadline it can commit
-      // to, and sleeping only up to the deadline is a send the provider already said it will
-      // refuse. End here instead: the caller receives the upstream answer with its
-      // Retry-After intact and applies its own policy, exactly as on the direct path.
+  for (let attempt = 0; ; attempt++) {
+    lastStatus = res.status;
+    const transient = isTransientUpstreamStatus(res.status);
+    if (transient) observedTransient = true;
+    const instructedDelay = transient ? retryAfterDelayMs(res.headers) : undefined;
+    const stop = (reason: string): Response => {
+      stopReason = reason;
+      if (transient) reportWait(res, instructedDelay, reason);
       return res;
-    }
+    };
+    // Preserve every terminal, cancellation and spend admission guard.
+    if (res.ok) return stop(observedTransient ? "recovered-headers" : "ok");
+    if (!transient) return stop("non-transient-status");
+    if (remaining() <= 0) return stop("send-budget-exhausted");
+    if (isNonReplayableResponse(res)) return stop("non-replayable");
+    if (res.headers.get(REPLAY_REFUSAL_NO_RETRY_HEADER) === REPLAY_REFUSAL_NO_RETRY_VALUE) return stop("upstream-no-retry");
+    if (opts.abortSignal?.aborted) return stop("cancelled");
+    if (Date.now() - attemptStart > slowAttemptMs && !isAuthoritativePreOutputRefusal(res)) return stop("slow-attempt");
+    if (await isContextOverflowResponse(res, opts.abortSignal)) return stop("context-overflow");
+    if (opts.abortSignal?.aborted) return stop("cancelled");
+    // This is a deadline, not a clamp. Never send before the origin's instruction.
+    if (instructedDelay !== undefined && instructedDelay > waitDeadlineMs) return stop("retry-after-ceiling");
     console.warn(
       `[upstream-retry] transient ${res.status}${opts.label ? ` (${opts.label})` : ""} — retrying (${sent + recovered + 1}/${budget})`,
     );
     const delay = retryBackoffDelayMs(attempt, {
       baseDelayMs: TRANSIENT_RETRY_BASE_DELAY_MS,
-      maxDelayMs: TRANSIENT_RETRY_MAX_DELAY_MS,
-      headers: res.headers,
+      maxDelayMs: budget > 10 ? 60_000 : TRANSIENT_RETRY_MAX_DELAY_MS,
+      retryAfterMs: instructedDelay,
       retryAfterIsLowerBound: true,
     });
+    reportWait(res, instructedDelay, "wait", delay);
     // Funded retries can lose spend admission during backoff. Keep the upstream refusal
     // readable until the replacement is admitted.
     if (opts.reserveRetrySpend?.()) {
       retainedResponse = await retainPacedRetryResponse(res, opts.abortSignal, opts.readRetryResponseBody);
     } else cancelResponseBodyBestEffort(res);
-    await sleepWithAbort(delay, opts.abortSignal);
+    const waitStart = performance.now();
+    try {
+      await sleepWithAbort(delay, opts.abortSignal);
+    } finally {
+      waitedMs += performance.now() - waitStart;
+    }
+    retryCount += 1;
     attemptStart = Date.now();
     transientStatuses.push(res.status);
     try {
@@ -1006,16 +1087,22 @@ export async function fetchWithTransientRetry(
       throw new UpstreamRetryEvidenceError(transientStatuses, err);
     }
   }
-  // Budget exhausted: the last response is returned with its body intact.
-  return res;
   } catch (err) {
+    stopReason = opts.abortSignal?.aborted ? "cancelled" : err instanceof SendBudgetExhaustedError
+      ? "send-budget-exhausted" : "transport-error";
     if (!(err instanceof SendBudgetExhaustedError) || !retainedResponse) throw err;
     const preceding = retainedResponse;
     retainedResponse = undefined;
+    lastStatus = preceding.status;
     return preceding;
   } finally {
     if (retainedResponse) cancelResponseBodyBestEffort(retainedResponse);
-    try { opts.onSendsConsumed?.(sent); } finally { opts.onSendsConsumed?.close?.(); }
+    try { opts.onSendsConsumed?.(sent); } finally {
+      opts.onSendsConsumed?.close?.();
+      if (observedTransient) telemetry({ event: "cycle", stopReason, status: lastStatus ?? null,
+        sendsConsumed: sent + recovered, retryCount, waitedMs: Math.round(waitedMs), ceilingMs: waitDeadlineMs,
+        physicalSendsSoFar: opts.retryTelemetry?.physicalStarted?.() ?? null });
+    }
   }
 }
 

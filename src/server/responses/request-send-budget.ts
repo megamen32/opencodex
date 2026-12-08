@@ -107,6 +107,8 @@ export function createResponsesSendBudget(
   // parent's spend instead of starting over per target -- both halves of the measured
   // amplification in #4546.
   const sendBudget = options.sendBudget ?? createInferenceSendBudget(req, logCtx, options.hostedAdvisorSpendScope?.ceilings);
+  const telemetryBudget = isRequestExecutionBudget(sendBudget) ? sendBudget : undefined;
+  if (telemetryBudget) logCtx.logicalRequestId ??= telemetryBudget.logicalRequestId;
   // The root workflow is the user-visible task. A per-request cap cannot bound a fan-out that
   // sends once per child seven hundred times, so every send charged to the request is charged
   // to the root as well (#4546).
@@ -494,6 +496,7 @@ export function createResponsesSendBudget(
      * prepaid allowance and target-local count; shared admission keeps every booking spent.
      */
     get sendsUsed(): number { return sendBudget.used; },
+    telemetryBudget,
     adapterSendBudget,
     compactHandoffSendCeiling,
     hasCapturedSpendCeiling,
@@ -540,6 +543,8 @@ function adapterDispatchBudgetView(
 ): RequestExecutionBudget {
   return {
     get physicalStarted() { return budget.physicalStarted; },
+    get nativePhysicalDispatches() { return budget.nativePhysicalDispatches; },
+    recordNativePhysicalDispatch: () => budget.recordNativePhysicalDispatch?.(),
     get physicalLimit() { return budget.physicalLimit; },
     get workflowCountObserved() { return budget.workflowCountObserved; },
     get spendEnforced() { return budget.spendEnforced; },

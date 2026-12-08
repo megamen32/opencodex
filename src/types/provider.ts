@@ -86,12 +86,16 @@ export interface TransientRetryPolicy {
   /** Master switch for a qualifying policy (default true). */
   enabled?: boolean;
   /**
-   * Total upstream sends allowed for one request, including the first (1..10, key-auth default 3).
+   * Total upstream sends allowed for one request, including the first (1..1000, key-auth default 3).
    *
    * Not a per-layer retry count: the connection-reset and transient-status recovery layers
    * share this single budget, so `3` means at most three real requests reach the provider.
    */
   attempts?: number;
+  /** Maximum time to hold empty Responses lifecycle frames while waiting for a replayable refusal. */
+  holdMaxMs?: number;
+  /** Keep waiting at local pre-dispatch recovery gates until cancellation. */
+  waitForRecovery?: boolean;
 }
 
 /**

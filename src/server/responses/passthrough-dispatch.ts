@@ -130,6 +130,7 @@ import { streamingContextOverflowResponse } from "./context-overflow";
 import {
   SendBudgetExhaustedError, errorDestinationLabel,
   fetchWithTransientRetry,
+  EXTENDED_RETRY_AFTER_CEILING_MS,
   applyUpstreamRecoveryInit,
   isNonReplayableResponse,
   isConnectionResetError,
@@ -267,6 +268,7 @@ export async function preparePassthroughExchange(
     | "initialSendAllowance"
     | "noteInitialDispatch"
     | "adapterSendBudget"
+    | "telemetryBudget"
   >,
 ) {
   const { config, logCtx, options, req } = requestContext;
@@ -748,6 +750,15 @@ export async function preparePassthroughExchange(
     const connectMs = resolveConnectTimeoutMs(config.connectTimeoutMs, { localUpstream: isLocalUpstream(route.provider.baseUrl) });
     // Each leg re-reads the live provider policy and remaining physical sends.
     const transientSendPolicy = () => transientRetryPolicyFor(route.provider);
+    const transientRecoveryOptions = () => isCanonicalOpenAiForwardProvider(route.provider) ? {
+      retryTelemetry: {
+        logicalRequestId: sendBudgetState.telemetryBudget?.logicalRequestId,
+        physicalStarted: () => sendBudgetState.telemetryBudget?.nativePhysicalDispatches,
+      },
+      ...(!options.comboAttempt && transientSendPolicy() !== null
+        && route.provider.transientRetryOn5xx?.waitForRecovery === true
+        ? { retryAfterCeilingMs: EXTENDED_RETRY_AFTER_CEILING_MS } : {}),
+    } : {};
     const { compactHandoffSendCeiling } = sendBudgetState;
     const reserveRetrySpend = () => sendBudgetState.adapterSendBudget?.spendEnforced === true
       && (compactHandoffSendCeiling !== undefined || isCanonicalOpenAiForwardProvider(route.provider) && transientSendPolicy() !== null);
@@ -765,7 +776,13 @@ export async function preparePassthroughExchange(
       parsed,
       currentRequest: () => request,
     });
-    const recordPhysicalSend = replayGuard.sendHandler;
+    const observeNativeDispatch = () => {
+      if (isCanonicalOpenAiForwardProvider(route.provider)) sendBudgetState.telemetryBudget?.recordNativePhysicalDispatch?.();
+    };
+    const recordPhysicalSend = (next?: () => void) => replayGuard.sendHandler(() => {
+      next?.();
+      observeNativeDispatch();
+    });
     /**
      * The operator's replacement grant for THIS logical request.
      *
@@ -995,7 +1012,11 @@ export async function preparePassthroughExchange(
     // #6969: Subscription sends hold empty lifecycle frames so a pre-output refusal reaches the ladder below.
     const preOutputRefusals = new PoolPreOutputRefusals();
     const preOutputRefusalHold = () => subscriptionPreOutputRefusalHold(admissionState.authCtx, route.provider, connectMs, options.comboAttempt);
-    const onContinuationDispatch = createNativeContinuationDispatch(sendBudgetState, logCtx);
+    const claimContinuationDispatch = createNativeContinuationDispatch(sendBudgetState, logCtx);
+    const onContinuationDispatch: typeof claimContinuationDispatch = frame => {
+      claimContinuationDispatch(frame);
+      observeNativeDispatch();
+    };
     try {
       // Transient-5xx pre-stream retry (devlog/_plan/260716_claudecode_hardening/010):
       // the ChatGPT backend emits transient 502/520s that an immediate retry absorbs.
@@ -1035,7 +1056,7 @@ export async function preparePassthroughExchange(
             // retry wrapper replaces — proves the host was reached (#914 review).
             .then(adoptObservedResponse).then(preOutputRefusals.observe);
         },
-        { abortSignal: upstream.signal, label: safeHostLabel(request.url), destination: errorDestinationLabel(request.url),
+        { ...transientRecoveryOptions(), abortSignal: upstream.signal, label: safeHostLabel(request.url), destination: errorDestinationLabel(request.url),
           attempts: sendBudgetState.initialSendAllowance(transientSendAttempts()),
           reserveRetrySpend,
           onSendsConsumed: initialAccounting.report,
@@ -1115,7 +1136,7 @@ export async function preparePassthroughExchange(
             beforeDispatch: isCanonicalOpenAiForwardProvider(route.provider)
               ? createCodexAuthDispatchGuard(admissionState.authCtx, options.codexAuthPolicy ?? config, route.modelId, options.admission, options.visionDescribeTerminal === true) : undefined,
           }), route.provider.authMode === "forward").then(adoptObservedResponse),
-        { abortSignal: upstream.signal, label: safeHostLabel(request.url), destination: errorDestinationLabel(request.url),
+        { ...transientRecoveryOptions(), abortSignal: upstream.signal, label: safeHostLabel(request.url), destination: errorDestinationLabel(request.url),
           attempts: remainingTransientSendBudget(transientSendAttempts()),
           reserveRetrySpend, retryFrom, onSendsConsumed: accounting.report, claimAmbiguousResend: claimPreHeaderResend },
       );
@@ -1210,7 +1231,7 @@ export async function preparePassthroughExchange(
               route.provider.authMode === "forward")
               .then(adoptObservedResponse);
           },
-          { abortSignal: upstream.signal, label: safeHostLabel(request.url), destination: errorDestinationLabel(request.url), attempts: allowance.attempts,
+          { ...transientRecoveryOptions(), abortSignal: upstream.signal, label: safeHostLabel(request.url), destination: errorDestinationLabel(request.url), attempts: allowance.attempts,
             reserveRetrySpend, retryFrom: reserveRetrySpend() ? preserveFailureResponse : undefined, onSendsConsumed: recoveryAccounting.report,
             claimAmbiguousResend: recovery === "empty-completion" ? undefined : claimPreHeaderResend },
         );
@@ -1577,7 +1598,7 @@ export async function preparePassthroughExchange(
               route.provider.authMode === "forward")
               .then(adoptObservedResponse);
           },
-          { abortSignal: upstream.signal, label: safeHostLabel(request.url), destination: errorDestinationLabel(request.url), attempts: remainingTransientSendBudget(transientSendAttempts()),
+          { ...transientRecoveryOptions(), abortSignal: upstream.signal, label: safeHostLabel(request.url), destination: errorDestinationLabel(request.url), attempts: remainingTransientSendBudget(transientSendAttempts()),
             reserveRetrySpend, retryFrom, onSendsConsumed: failoverAccounting.report, claimAmbiguousResend: claimPreHeaderResend },
         );
       } catch (err) {
@@ -1673,6 +1694,7 @@ export async function preparePassthroughExchange(
           onPhysicalSend: (retryRequest, body) => {
             sendBudgetState.noteTargetSends(1);
             replayGuard.record(retryRequest, body);
+            observeNativeDispatch();
           },
           onResponse: (response, retryAuthCtx, retryRequest) => {
             adoptCodexWsStage(response, logCtx);

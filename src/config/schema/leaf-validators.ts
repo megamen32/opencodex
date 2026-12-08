@@ -111,12 +111,13 @@ export const retryOn429PolicySchema = z.object({
 
 /**
  * `transientRetryOn5xx` accepts only these keys. `attempts` is a TOTAL send budget shared by
- * both retry layers, so the ceiling is deliberately lower than `retryOn429`'s: 10 total sends
- * against an already-failing provider is already generous.
+ * both retry layers. Extended budgets use slower backoff in upstream-retry.ts.
  */
 export const transientRetryOn5xxPolicySchema = z.object({
   enabled: z.boolean().optional(),
-  attempts: z.number().int().min(1).max(10).optional(),
+  attempts: z.number().int().min(1).max(1000).optional(),
+  holdMaxMs: z.number().int().min(1_000).max(120_000).optional(),
+  waitForRecovery: z.boolean().optional(),
 }).strict();
 
 /**

@@ -135,6 +135,10 @@ function ProviderSettingsForm({
   const [preserveReasoningReplay, setPreserveReasoningReplay] = useState(initial.draft.preserveReasoningReplay);
   const [liveModels, setLiveModels] = useState(initial.draft.liveModels);
   const [subscriptionRetries, setSubscriptionRetries] = useState(initial.draft.subscriptionRetries);
+  const [subscriptionRetryHoldMs, setSubscriptionRetryHoldMs] = useState(initial.draft.subscriptionRetryHoldMs);
+  const [waitForRecovery, setWaitForRecovery] = useState(initial.draft.waitForRecovery);
+  const [rateLimitRetry, setRateLimitRetry] = useState(initial.draft.rateLimitRetry);
+  const [resetRetries, setResetRetries] = useState(initial.draft.resetRetries);
   const [cursorHttpVersion, setCursorHttpVersion] = useState<CursorHttpVersion>(initial.draft.cursorHttpVersion);
   const [baseline, setBaseline] = useState<ProviderSettingsDraft>(initial.baseline);
   const [saving, setSaving] = useState(false);
@@ -180,11 +184,12 @@ function ProviderSettingsForm({
 
   const draft = useMemo<ProviderSettingsDraft>(() => ({
     adapter, baseUrl, project, location, defaultModel, authMode, apiKeyTransport, note,
-    allowPrivateNetwork, preserveReasoningReplay, liveModels, cursorHttpVersion, subscriptionRetries,
+    allowPrivateNetwork, preserveReasoningReplay, liveModels, cursorHttpVersion, subscriptionRetries, subscriptionRetryHoldMs,
+    waitForRecovery, rateLimitRetry, resetRetries,
     pacingEnabled, keyPacing, pacingRpm, pacingDelay, pacingConcurrency, pacingModels,
   }), [adapter, allowPrivateNetwork, apiKeyTransport, authMode, baseUrl, cursorHttpVersion, defaultModel,
     keyPacing, liveModels, location, note, pacingConcurrency, pacingDelay, pacingEnabled, pacingModels, pacingRpm,
-    preserveReasoningReplay, project, subscriptionRetries]);
+    preserveReasoningReplay, project, subscriptionRetries, subscriptionRetryHoldMs, waitForRecovery, rateLimitRetry, resetRetries]);
 
   const applyDraft = (next: ProviderSettingsDraft) => {
     setAdapter(next.adapter);
@@ -199,6 +204,10 @@ function ProviderSettingsForm({
     setPreserveReasoningReplay(next.preserveReasoningReplay);
     setLiveModels(next.liveModels);
     setSubscriptionRetries(next.subscriptionRetries);
+    setSubscriptionRetryHoldMs(next.subscriptionRetryHoldMs);
+    setWaitForRecovery(next.waitForRecovery);
+    setRateLimitRetry(next.rateLimitRetry);
+    setResetRetries(next.resetRetries);
     setCursorHttpVersion(next.cursorHttpVersion);
     setPacingEnabled(next.pacingEnabled);
     setKeyPacing({ ...next.keyPacing, ...(next.keyPacing.keys ? { keys: { ...next.keyPacing.keys } } : {}) });
@@ -350,6 +359,16 @@ function ProviderSettingsForm({
       ? resolvedBaseUrlForChoice(baseUrlChoices, endpointChoice, baseUrl)
       : baseUrl.trim();
     if (!adapter.trim() || !nextBaseUrl) { setMsg({ ok: false, text: t("pws.adapterBaseRequired") }); return false; }
+    const validInteger = (value: string, min: number, max: number) =>
+      value.trim() !== "" && Number.isSafeInteger(Number(value)) && Number(value) >= min && Number(value) <= max;
+    if (isCanonicalOpenAi && (
+      (subscriptionRetries !== "" && !validInteger(subscriptionRetries, 0, 999)) ||
+      (subscriptionRetryHoldMs !== "" && !validInteger(subscriptionRetryHoldMs, 1000, 120000)) ||
+      !validInteger(rateLimitRetry.attempts, 1, 20) ||
+      !validInteger(rateLimitRetry.intervalMs, 100, 600000) ||
+      !validInteger(rateLimitRetry.maxIntervalMs, 100, 600000) ||
+      Number(rateLimitRetry.intervalMs) > Number(rateLimitRetry.maxIntervalMs)
+    )) { setMsg({ ok: false, text: t("pws.retryInvalid") }); return false; }
     setSaving(true);
     setMsg(null);
     try {
@@ -579,11 +598,57 @@ function ProviderSettingsForm({
       </>}
       {isCanonicalOpenAi && (
         <div className="pwi-settings-field">
-          <span className="pwi-settings-label">{t("pws.subscriptionRetries")}</span>
-          <Select fullWidth label={t("pws.subscriptionRetries")} value={subscriptionRetries} onChange={setSubscriptionRetries}
-            options={[{ value: "", label: t("pws.subscriptionRetriesDefault") }, ...Array.from({ length: 10 }, (_, i) => ({
-              value: String(i), label: String(i),
-            }))]} />
+          <span className="pwi-settings-label">{t("pws.retryPolicy")}</span>
+          <label className="pwi-pacing-toggle">
+            <input type="checkbox" checked={waitForRecovery} onChange={e => setWaitForRecovery(e.target.checked)} />
+            {t("pws.waitForRecovery")}
+          </label>
+          <span className="pwi-settings-hint">{t("pws.waitForRecoveryHint")}</span>
+          <label className="pwi-settings-field">
+            <span className="pwi-settings-label">{t("pws.subscriptionRetries")}</span>
+            <input className="input" type="number" min="0" max="999" step="1"
+              value={subscriptionRetries} onChange={e => setSubscriptionRetries(e.target.value)}
+              placeholder={t("pws.subscriptionRetriesDefault")} />
+            <span className="pwi-settings-hint">{t("pws.retryExtendedHint")}</span>
+          </label>
+          <label className="pwi-settings-field">
+            <span className="pwi-settings-label">{t("pws.subscriptionRetryHold")}</span>
+            <input className="input" type="number" min="1000" max="120000" step="1000"
+              value={subscriptionRetryHoldMs} onChange={e => setSubscriptionRetryHoldMs(e.target.value)}
+              placeholder="10000" />
+          </label>
+          <label className="pwi-pacing-toggle">
+            <input type="checkbox" checked={rateLimitRetry.enabled} onChange={e => setRateLimitRetry(p => ({ ...p, enabled: e.target.checked }))} />
+            {t("pws.rateLimitEnabled")}
+          </label>
+          {rateLimitRetry.enabled && <>
+            <label className="pwi-settings-field">
+              <span className="pwi-settings-label">{t("pws.rateLimitAttempts")}</span>
+              <input className="input" type="number" min="1" max="20" value={rateLimitRetry.attempts}
+                onChange={e => setRateLimitRetry(p => ({ ...p, attempts: e.target.value }))} />
+            </label>
+            <label className="pwi-settings-field">
+              <span className="pwi-settings-label">{t("pws.rateLimitInterval")}</span>
+              <input className="input" type="number" min="100" max="600000" step="100"
+                value={rateLimitRetry.intervalMs} onChange={e => setRateLimitRetry(p => ({ ...p, intervalMs: e.target.value }))} />
+            </label>
+            <label className="pwi-settings-field">
+              <span className="pwi-settings-label">{t("pws.rateLimitMaxInterval")}</span>
+              <input className="input" type="number" min="100" max="600000" step="100"
+                value={rateLimitRetry.maxIntervalMs} onChange={e => setRateLimitRetry(p => ({ ...p, maxIntervalMs: e.target.value }))} />
+            </label>
+            <label className="pwi-pacing-toggle">
+              <input type="checkbox" checked={rateLimitRetry.respectRetryAfter}
+                onChange={e => setRateLimitRetry(p => ({ ...p, respectRetryAfter: e.target.checked }))} />
+              {t("pws.respectRetryAfter")}
+            </label>
+          </>}
+          <label className="pwi-settings-field">
+            <span className="pwi-settings-label">{t("pws.resetRetries")}</span>
+            <Select fullWidth label={t("pws.resetRetries")} value={resetRetries} onChange={setResetRetries}
+              options={[{ value: "", label: t("pws.resetRetriesOff") }, ...[1, 2].map(i => ({ value: String(i), label: String(i) }))]} />
+            <span className="pwi-settings-hint">{t("pws.resetRetriesHint")}</span>
+          </label>
         </div>
       )}
       {adapter.trim() === "cursor" && (

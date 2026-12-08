@@ -315,7 +315,8 @@ export async function resolveResponsesCodexAuth(
         requestScopedMainCredential,
         beginCodexAccountSelection: codexAccountSelectionForTurn(options.turnAdmissionLease),
         resolveCodexModelEntitlements: options.resolveCodexModelEntitlements,
-        signal: options.abortSignal,
+        signal: options.abortSignal ?? req.signal,
+        waitForRecovery: !options.comboAttempt,
         nativeMainRefreshDependencies: options.nativeMainRefreshDependencies,
         retainAccountForUploadedFiles,
       });

@@ -541,13 +541,25 @@ describe("PATCH and POST validate the settings they name", () => {
     await withServer({ openai: { adapter: "openai-responses", authMode: "forward",
       baseUrl: "https://chatgpt.com/backend-api/codex", codexAccountMode: "direct" } }, async url => {
       const path = "/api/providers?name=openai";
-      const policy = { attempts: 6 };
-      expect((await send(url, path, "PATCH", { transientRetryOn5xx: policy })).status).toBe(200);
+      // Existing canonical DNS can be synthetic on proxy networks. A retry-only
+      // edit should not re-admit the destination; edits to transport still must.
+      const dns = spyOn(destinationPolicy, "providerDestinationResolvedError").mockResolvedValue("documentation address");
+      const policy = { attempts: 1000, holdMaxMs: 120000, waitForRecovery: true };
+      const retryOn429 = { enabled: true, attempts: 20, intervalMs: 10000, maxIntervalMs: 600000, respectRetryAfter: true };
+      const retryOnReset = { enabled: true, replacements: 2 };
+      expect((await send(url, path, "PATCH", { transientRetryOn5xx: policy, retryOn429, retryOnReset })).status).toBe(200);
+      expect(loadConfig().providers.openai?.retryOn429).toEqual(retryOn429);
+      expect(loadConfig().providers.openai?.retryOnReset).toEqual(retryOnReset);
       expect(loadConfig().providers.openai?.transientRetryOn5xx).toEqual(policy);
+      expect(dns).not.toHaveBeenCalled();
+      expect((await send(url, path, "PATCH", { baseUrl: "https://chatgpt.com/backend-api/codex" })).status).toBe(400);
+      expect(dns).toHaveBeenCalled();
       const rows = await (await fetch(new URL("/api/providers", url))).json() as Array<Record<string, unknown>>;
       expect(rows.find(row => row.name === "openai")?.transientRetryOn5xx).toEqual(policy);
+      expect(rows.find(row => row.name === "openai")?.retryOn429).toEqual(retryOn429);
+      expect(rows.find(row => row.name === "openai")?.retryOnReset).toEqual(retryOnReset);
       for (const invalid of [
-        { attempts: 0 }, { attempts: 11 }, { attempts: 1.5 },
+        { attempts: 0 }, { attempts: 1001 }, { attempts: 1.5 },
         { enabled: "true", attempts: 3 }, { attempts: 3, surprise: true },
       ]) {
         expect((await send(url, path, "PATCH", { transientRetryOn5xx: invalid })).status).toBe(400);
@@ -587,7 +599,7 @@ describe("PATCH and POST validate the settings they name", () => {
   test("PATCH refuses a malformed retry policy instead of storing it", async () => {
     await withServer({ relay: { adapter: "openai-chat", baseUrl: BASE_URL, apiKey: "sk-relay" } }, async url => {
       for (const [field, value] of [
-        ["transientRetryOn5xx", { attempts: 99 }],
+        ["transientRetryOn5xx", { attempts: 1001 }],
         ["transientRetryOn5xx", "nope"],
         ["transientRetryOn5xx", { enabled: true, attempts: 3, surprise: true }],
         ["retryOn429", { attempts: 99 }],
@@ -621,7 +633,7 @@ describe("PATCH and POST validate the settings they name", () => {
   test("POST refuses a malformed retry policy instead of storing it", async () => {
     await withServer({}, async url => {
       for (const provider of [
-        { transientRetryOn5xx: { attempts: 99 } },
+        { transientRetryOn5xx: { attempts: 1001 } },
         { transientRetryOn5xx: "nope" },
         { retryOn429: { attempts: 99 } },
         { retryOnReset: { replacements: 99 } },

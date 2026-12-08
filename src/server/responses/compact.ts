@@ -116,6 +116,7 @@ import {
 import {
   fetchWithResetRetry,
   fetchWithTransientRetry,
+  EXTENDED_RETRY_AFTER_CEILING_MS,
   applyUpstreamRecoveryInit,
   isNonReplayableResponse,
   retainPacedRetryResponse,
@@ -863,6 +864,7 @@ export async function handleResponsesCompact(
   // no budget at all, so `handleResponsesInner` minted a fresh four after the native attempt
   // had already spent some of the first one.
   let sendBudget: RequestExecutionBudget = options.sendBudget ?? createInferenceSendBudget(req, logCtx);
+  logCtx.logicalRequestId ??= sendBudget.logicalRequestId;
   const enteredWithConfiguredSend = sendBudget.explicitSendCeiling !== undefined && sendBudget.used > 0;
   let nativeNotFound: Response | undefined;
   // A manual override onto another backend must not mint ciphertext the conversation model cannot replay.
@@ -919,6 +921,7 @@ export async function handleResponsesCompact(
           requestScopedMainCredential,
           beginCodexAccountSelection: codexAccountSelectionForTurn(turnAdmissionLease),
           signal: req.signal,
+          waitForRecovery: true,
           nativeMainRefreshDependencies: options.nativeMainRefreshDependencies,
           // #4778: the same retention the regular Responses path passes at its final auth. The
           // post-429 guard below only declines to move AFTER this resolution has already bound
@@ -1290,7 +1293,11 @@ export async function handleResponsesCompact(
                 { ...init, headers: sendHeaders, body: JSON.stringify({ ...buildCompactSendBody() as typeof compactBody, model: route.modelId }) },
                 init.signal ?? req.signal, connectMs(), false, physicalFetch);
             } : undefined,
-          onPhysicalDispatch: () => { noteCredentialAttemptSend(logCtx, route, sendProvider, receipt?.recovery ?? upstreamRecovery); receipt?.onDispatch?.(); },
+          onPhysicalDispatch: () => {
+            noteCredentialAttemptSend(logCtx, route, sendProvider, receipt?.recovery ?? upstreamRecovery);
+            receipt?.onDispatch?.();
+            if (isCanonicalOpenAiForwardProvider(sendProvider)) sendBudget.recordNativePhysicalDispatch?.();
+          },
         }),
         // Every credential-bearing forward send gets manual redirects, not only
         // pool sends: direct mode carries the caller's credential too (#914).
@@ -1306,6 +1313,15 @@ export async function handleResponsesCompact(
       const beforeSend = reporter.beforeSend;
       if (enteredWithConfiguredSend && beforeSend) reporter.beforeSend = () => beforeSend(true);
       return fetchWithTransientRetry(doFetch, {
+          ...(isCanonicalOpenAiForwardProvider(sendProvider) ? {
+            retryTelemetry: {
+              logicalRequestId: sendBudget.logicalRequestId,
+              physicalStarted: () => sendBudget.nativePhysicalDispatches,
+            },
+            ...(transientRetryPolicyFor(sendProvider) !== null
+              && sendProvider.transientRetryOn5xx?.waitForRecovery === true
+              ? { retryAfterCeilingMs: EXTENDED_RETRY_AFTER_CEILING_MS } : {}),
+          } : {}),
           abortSignal: req.signal,
           label: safeHostLabel(compactUrl), destination: errorDestinationLabel(compactUrl),
           // Key auth and opted-in canonical ChatGPT use the configured logical-request total,
