@@ -15,6 +15,7 @@ import { reconcileQuotaRecovery, sweepExpiredQuotaRecovery } from "../codex/quot
 import { bindUpstreamRequestCompressionConfig } from "../server/responses/request-compression";
 import { bindWorkflowBudgetConfig } from "./workflow-budget-config";
 import { setReplayRefusalRetryable } from "./upstream-retry";
+import { setAdaptiveConcurrencyShadowEnabled } from "./adaptive-concurrency-shadow";
 import {
   listLiveCodexAccountIds,
   reconcileCodexRoutingHealth,
@@ -93,6 +94,7 @@ export function setLiveStateStoreConfig(config: OcxConfig): void {
   bindWorkflowBudgetConfig(config);
   // Bind the persisted refusal policy on startup; live Settings writes also update it.
   setReplayRefusalRetryable(config.replayRefusalRetryable === true);
+  setAdaptiveConcurrencyShadowEnabled(config.adaptiveConcurrencyShadow === true);
   notifyLiveConfigObservers(config);
 }
 

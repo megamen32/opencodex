@@ -11,6 +11,7 @@ import { CODEX_RESPONSES_HTTP_URL, type PreparedCodexWsRequest } from "./codex-w
 import { CodexWsCorrelation } from "./codex-ws-correlation";
 import type { CodexWsSession } from "./codex-ws-session";
 import { captureSendAdmission } from "./send-admission";
+import { beginAdaptiveConcurrencyShadow, classifyShadowTerminal, type ShadowOutcome } from "../../lib/adaptive-concurrency-shadow";
 import { UPGRADE_DEADLINE_MS, CODEX_WS_LIVENESS_PING_INTERVAL_MS, CODEX_WS_RESPONSE_PRELUDE_TIMEOUT_MS,
   CODEX_WS_COMMITTED_SILENT_INTERVALS, MAX_CODEX_WS_FRAME_BYTES,
   MAX_CODEX_WS_QUEUE_BYTES, markCodexWsResponse, markCodexWsPreludeProjection, normalizeResponsesWsRelayEvent, closedBeforeTerminalMessage,
@@ -153,6 +154,19 @@ export function codexWsExchange(options: ExchangeOptions): Promise<Response> {
     let received = false;
     let responseCommitted = false;
     let terminal = false;
+    // Only canonical, non-steered turns: one live upstream create at a time.
+    // HTTP fallback and native-control continuations are deliberately not sampled.
+    let shadowFinish: ((outcome: ShadowOutcome) => void) | undefined;
+    const finishShadow = (outcome: ShadowOutcome) => {
+      const finish = shadowFinish;
+      shadowFinish = undefined;
+      finish?.(outcome);
+    };
+    const startShadow = () => {
+      if (prepared.canonical && url === CODEX_RESPONSES_HTTP_URL && !nativeControl) {
+        shadowFinish = beginAdaptiveConcurrencyShadow(prepared.model);
+      }
+    };
     // #4191: the counters behind the failure classification. A user whose long
     // thread died here could not tell an unanswered socket from one that carried
     // only quota frames, because both arrived as the same one-line message.
@@ -213,12 +227,15 @@ export function codexWsExchange(options: ExchangeOptions): Promise<Response> {
       cancel() {
         if (terminal) return;
         terminal = true;
+        finishShadow("cancelled");
         cleanup();
         session.dispose();
       },
     }, new ByteLengthQueuingStrategy({ highWaterMark: MAX_CODEX_WS_QUEUE_BYTES }));
 
     const cleanup = () => {
+      finishShadow(signal?.aborted && (signal.reason as { name?: unknown } | null)?.name !== "TimeoutError"
+        ? "cancelled" : "interrupted");
       clearTimeout(upgradeTimer);
       clearTimeout(silenceTimer);
       clearTimeout(pingTimer);
@@ -642,6 +659,7 @@ export function codexWsExchange(options: ExchangeOptions): Promise<Response> {
       }
       try {
         ws.send(frameText);
+        startShadow();
         if (incrementalPlan) recordIncrementalDispatch(incrementalPlan);
         sentAt = Date.now();
       } catch {
@@ -751,6 +769,8 @@ export function codexWsExchange(options: ExchangeOptions): Promise<Response> {
           && record(normalized.payload.error) && normalized.payload.error.code === "previous_response_not_found"
           && ((!Object.hasOwn(normalized.payload, "status") && !Object.hasOwn(normalized.payload, "status_code"))
             || (cacheMissStatus !== undefined && cacheMissStatus >= 400 && cacheMissStatus < 500))) {
+          // The rejected delta is over before waiting on the full-create admission.
+          finishShadow("other");
           frameText = incrementalPlan.fullFrameText;
           incrementalPlan = { ...incrementalPlan, frameText, delta: false, sentBytes: incrementalPlan.fullBytes };
           if (signal?.aborted) { onAbort(); return; }
@@ -778,6 +798,7 @@ export function codexWsExchange(options: ExchangeOptions): Promise<Response> {
               if (terminal || signal?.aborted) return;
               recoveryAdmissionPending = false;
               ws.send(frameText);
+              startShadow();
               recordIncrementalDispatch(incrementalPlan!);
               sentAt = Date.now();
             };
@@ -809,6 +830,7 @@ export function codexWsExchange(options: ExchangeOptions): Promise<Response> {
           catch (error) { failStream(error); return; }
           if (rejection) {
             terminal = true;
+            finishShadow(classifyShadowTerminal(type, rejection.status, undefined));
             cleanup();
             try { controller.close(); } catch { /* unused stream already closed */ }
             session.dispose();
@@ -893,6 +915,10 @@ export function codexWsExchange(options: ExchangeOptions): Promise<Response> {
       if (nativeControl ? steeringEnded : (type === "response.completed" || type === "response.failed" || type === "response.incomplete" || type === "error")) {
         const completedId = correlation?.completed(normalized.payload) ?? null;
         terminal = true;
+        const payload = normalized.payload;
+        const error = record(payload.error) ? payload.error
+          : record(payload.response) && record(payload.response.error) ? payload.response.error : payload;
+        finishShadow(classifyShadowTerminal(type, refusalStatus ?? codexWsWrapperStatus(payload), error.code));
         cleanup();
         try { controller.close(); } catch { /* already closed */ }
         // Refresh the success record with the final counters: the commit-time
