@@ -108,6 +108,18 @@ It is only consulted when the adapter the failed combo leg resolved is `kiro` (s
 credential generation and login identity, independently of quota observation time. A
 completed response from that same live credential clears an older verdict after disk
 hydration. Suspension is a process-local quarantine; rate refusals use a short cooldown.
+Usage parsing counts every pool the account can still spend (#9307): an `ACTIVE` bonus in
+`usageBreakdownList[].bonuses` that has not expired, and an active free trial, add to the routed
+monthly percentage, which stays below 100 while any of their credit remains. The `Bonus credits` and
+`Free trial` windows are emitted only below 100%, because quota routing treats each custom window as
+an independent limit. An
+account is exhausted only when its plan, active bonuses and an active free trial are all spent with
+overage disabled. A pooled request (`kiroPreferAccountFailover`) still retries its own account once
+on a burst 429 whose stated delay is at most 5 seconds; it waits that delay itself, outside the
+process-wide throttle gate, so requests on other accounts do not queue behind it. A monthly or overage refusal, a longer
+delay, or a second 429 hands off to rotation without that retry.
+`tests/providers/kiro/kiro-usage-bonus.test.ts` and `tests/providers/kiro/kiro-pooled-throttle.test.ts`
+cover both halves.
 Reactive account rotation is presence-driven even when a proactive preference switch is
 off. Pre-dispatch exclusion of an already refused account requires effective proactive
 preference with the provider override taking precedence over the global setting.
@@ -289,7 +301,8 @@ comes from `output_config.format`) is a contract the CodeWhisperer wire has no r
   JSON, optionally in one whole-message code fence, is accepted without a retry. Prose, an empty clean response, or a tool
   input that fails validation (including truncated JSON), takes the one bounded `text_fallback` retry with a structured-output
   retry instruction, but only after a clean stop: under `MAX_TOKENS`, a content filter or an exhausted context window the stop's own terminal applies, because a retry would hit the same limit or verdict. The retry accepts JSON text only after a clean stop too. If the retry yields neither a valid call nor JSON text, including an empty or reasoning-only retry, the turn ends with a
-  non-retryable 502 `invalid_kiro_structured_output` error.
+  non-retryable 502 `invalid_kiro_structured_output` error. Messages renders this locally
+  validated failure as `overloaded_error` with the fixed provider-failure message.
 - Held prose never reaches a structured-output caller: every drain of held events drops text and
   releases only non-text events. Commentary that precedes a real client tool call is released with
   that call, as on ordinary turns.
@@ -339,7 +352,7 @@ A `metadataEvent` `stopReason` of `CONTENT_FILTERED` or `GUARDRAIL_INTERVENED` i
 Kiro attaches `stopDetails.refusal` (`category`, `explanation`) to the stop. `src/adapters/kiro-events.ts` reads it leniently, so a malformed shape drops only the details, and bounds both fields. The incomplete message carries them: `Kiro stopped with CONTENT_FILTERED, category BIO: <explanation>`. Before this, a tool-less turn (`disabled` mode carries no content when refused) fell through to the replay-safe `empty_kiro_stream`, which Claude clients saw as a retryable 502 overload. A stream with no content and no stop reason is still `empty_kiro_stream` and stays retryable.
 Coverage: `tests/providers/kiro/kiro-content-filter.test.ts` and `tests/server/server-kiro-refusal-e2e.test.ts`.
 
-`src/adapters/kiro-retry.ts` names exhausted-budget destinations only through the [bounded error-label contract](../data-planes/error-detail.md#client-error-bodies-chat); the shared constructor removes configured URL userinfo, path, query and fragment. It uses the configured executor for every generation send and may try the existing `q.{region}.amazonaws.com` host once after a canonical-host HTTP 502/503/504 before output, subject to the same send budget. Reset, 429, alternate, and completion-fallback sends wait for a pacing slot; only the first send is pre-paid. Kiro web-search turns are paced as well. A Kiro-local wrapper maps its header deadline to HTTP 504 without changing shared or Google fetch behavior; caller cancellation remains an abort. Final HTTP 5xx text is fixed for clients, and opt-in provider diagnostics carry only closed-set status and classification codes.
+`src/adapters/kiro-retry.ts` names exhausted-budget destinations only through the [bounded error-label contract](../data-planes/error-detail.md#client-error-bodies-chat); the shared constructor removes configured URL userinfo, path, query and fragment. It uses the configured executor for every generation send and may try the existing `q.{region}.amazonaws.com` host once after a canonical-host HTTP 502/503/504 before output, subject to the same send budget. Reset, 429, alternate, and completion-fallback sends wait for a pacing slot; only the first send is pre-paid. Kiro web-search turns are paced as well. A header deadline before the physical-send receipt maps to HTTP 504. A POST header deadline after the receipt maps to the [terminal replay refusal](../data-planes/replay-refusals.md). Caller cancellation remains an abort. Final HTTP 5xx text is fixed for clients, and opt-in provider diagnostics carry only closed-set status and classification codes.
 
 When a first Kiro stream needs a completion fallback, the fallback response's non-success
 body is read through the shared display-safe bounded reader with the attempt's abort signal.

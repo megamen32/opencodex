@@ -35,6 +35,7 @@ export interface ProviderSettingsDraft {
   project: string;
   location: string;
   defaultModel: string;
+  codexDaybreakModel: string;
   authMode: string;
   apiKeyTransport: "x-api-key" | "bearer";
   note: string;
@@ -46,6 +47,7 @@ export interface ProviderSettingsDraft {
   waitForRecovery: boolean;
   rateLimitRetry: { enabled: boolean; attempts: string; intervalMs: string; maxIntervalMs: string; respectRetryAfter: boolean };
   resetRetries: string;
+  extendedOverloadWait: boolean;
   cursorHttpVersion: "http2" | "http1.1";
   pacingEnabled: boolean;
   keyPacing: ProviderSettingsKeyPacing;
@@ -188,6 +190,7 @@ export function providerSettingsDraftFromItem(item: WorkspaceItem): ProviderSett
     project: item.project ?? "",
     location: item.location ?? "",
     defaultModel: item.defaultModel ?? "",
+    codexDaybreakModel: item.codexDaybreakModel ?? "",
     authMode: String(item.authMode ?? (item.keyOptional ? "local" : "key")),
     apiKeyTransport: item.apiKeyTransport ?? "x-api-key",
     note: item.note ?? "",
@@ -199,6 +202,7 @@ export function providerSettingsDraftFromItem(item: WorkspaceItem): ProviderSett
     waitForRecovery: item.transientRetryOn5xx?.waitForRecovery === true && item.transientRetryOn5xx.enabled !== false,
     rateLimitRetry: rateLimitRetryDraft(item),
     resetRetries: resetRetriesDraft(item),
+    extendedOverloadWait: Number(subscriptionRetries(item)) > 0 && item.transientRetryOn5xx?.overloadBackoff === "extended",
     cursorHttpVersion: effectiveCursorHttpVersion(item.upstreamHttpVersion),
     pacingEnabled: item.requestPacing?.enabled === true,
     keyPacing: {
@@ -339,6 +343,7 @@ export function providerSettingsFieldsDirty(draft: ProviderSettingsDraft, saved:
     || draft.baseUrl.trim() !== saved.baseUrl
     || (vertexSettings && (draft.project.trim() !== (saved.project ?? "") || draft.location.trim() !== (saved.location ?? "")))
     || draft.defaultModel.trim() !== (saved.defaultModel ?? "")
+    || (saved.name === "openai" && draft.codexDaybreakModel !== (saved.codexDaybreakModel ?? ""))
     || draft.authMode !== String(saved.authMode ?? (saved.keyOptional ? "local" : "key"))
     || (adapter === "anthropic" && draft.authMode === "key" && draft.apiKeyTransport !== (saved.apiKeyTransport ?? "x-api-key"))
     || draft.note.trim() !== (saved.note ?? "")
@@ -348,7 +353,8 @@ export function providerSettingsFieldsDirty(draft: ProviderSettingsDraft, saved:
       || draft.subscriptionRetryHoldMs !== subscriptionRetryHoldMs(saved)
       || draft.waitForRecovery !== (saved.transientRetryOn5xx?.waitForRecovery === true && saved.transientRetryOn5xx.enabled !== false)
       || providerSettingsValueSignature(draft.rateLimitRetry) !== providerSettingsValueSignature(rateLimitRetryDraft(saved))
-      || draft.resetRetries !== resetRetriesDraft(saved)))
+      || draft.resetRetries !== resetRetriesDraft(saved)
+      || (Number(draft.subscriptionRetries) > 0 && draft.extendedOverloadWait !== (saved.transientRetryOn5xx?.overloadBackoff === "extended"))))
     || (adapter === "cursor" && draft.cursorHttpVersion !== savedCursorHttpVersion);
 }
 
@@ -383,6 +389,9 @@ export function providerSettingsDeltaPatch(
   if (adapter !== baselineAdapter) patch.adapter = adapter;
   if (nextBaseUrl !== baseline.baseUrl.trim()) patch.baseUrl = nextBaseUrl;
   if (draft.defaultModel.trim() !== baseline.defaultModel.trim()) patch.defaultModel = draft.defaultModel.trim();
+  if (saved.name === "openai" && draft.codexDaybreakModel !== baseline.codexDaybreakModel) {
+    patch.codexDaybreakModel = draft.codexDaybreakModel || null;
+  }
   if (draft.authMode !== baseline.authMode) patch.authMode = draft.authMode;
   if (draft.note.trim() !== baseline.note.trim()) patch.note = draft.note.trim();
   if (draft.allowPrivateNetwork !== baseline.allowPrivateNetwork) patch.allowPrivateNetwork = draft.allowPrivateNetwork;
@@ -395,14 +404,19 @@ export function providerSettingsDeltaPatch(
     patch.preserveResponsesReasoningContent = draft.preserveReasoningReplay;
   }
   if (saved.name === "openai") {
+    const countChanged = draft.subscriptionRetries !== baseline.subscriptionRetries;
+    const waitChanged = draft.extendedOverloadWait !== baseline.extendedOverloadWait;
+    const retries = countChanged ? draft.subscriptionRetries : subscriptionRetries(saved);
     if (draft.subscriptionRetries !== baseline.subscriptionRetries
       || draft.subscriptionRetryHoldMs !== baseline.subscriptionRetryHoldMs
-      || draft.waitForRecovery !== baseline.waitForRecovery) {
+      || draft.waitForRecovery !== baseline.waitForRecovery
+      || (waitChanged && Number(retries) > 0)) {
       const policy = { ...(saved.transientRetryOn5xx ?? {}) };
       if (draft.subscriptionRetries !== baseline.subscriptionRetries) {
         if (draft.subscriptionRetries === "") {
           delete policy.attempts;
           delete policy.enabled;
+          delete policy.overloadBackoff;
         } else {
           policy.attempts = Number(draft.subscriptionRetries) + 1;
           if (policy.enabled === false) policy.enabled = true;
@@ -417,6 +431,10 @@ export function providerSettingsDeltaPatch(
           policy.waitForRecovery = true;
           if (policy.enabled === false) policy.enabled = true;
         } else delete policy.waitForRecovery;
+      }
+      if (waitChanged || (countChanged && Number(retries) === 0)) {
+        delete policy.overloadBackoff;
+        if (Number(retries) > 0 && draft.extendedOverloadWait) policy.overloadBackoff = "extended";
       }
       patch.transientRetryOn5xx = Object.keys(policy).length ? policy : null;
     }
@@ -463,6 +481,7 @@ export function rebaseProviderSettingsDraft(
     project: pick("project"),
     location: pick("location"),
     defaultModel: pick("defaultModel"),
+    codexDaybreakModel: pick("codexDaybreakModel"),
     authMode: pick("authMode"),
     apiKeyTransport: pick("apiKeyTransport"),
     note: pick("note"),
@@ -474,6 +493,7 @@ export function rebaseProviderSettingsDraft(
     waitForRecovery: pick("waitForRecovery"),
     rateLimitRetry: pick("rateLimitRetry"),
     resetRetries: pick("resetRetries"),
+    extendedOverloadWait: pick("extendedOverloadWait"),
     cursorHttpVersion: pick("cursorHttpVersion"),
     pacingEnabled: pick("pacingEnabled"),
     keyPacing: pick("keyPacing"),

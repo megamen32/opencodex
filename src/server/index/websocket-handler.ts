@@ -25,6 +25,8 @@ import { isReplayRefusalResponse } from "../../lib/upstream-retry";
 import {
   buildWarmupCompletionFrames,
   buildWsErrorFrame,
+  buildWsTurnForwardHeaders,
+  acpResumeConnectionForFrame,
   selectForwardHeaders,
   sendJsonFrame,
   buildResponsesWsData,
@@ -294,6 +296,7 @@ export function createWebsocketHandler(
         // leave stale invalidation ownership behind.
         updateCodexWebSocketAuthContext(ws, undefined);
 
+        const acpResumeConnection = acpResumeConnectionForFrame(ws.data, frame, ws.data.headers ?? new Headers());
         if (frame.generate === false) {
           for (const payload of buildWarmupCompletionFrames(frame)) {
             if (!isCurrent()) return;
@@ -316,6 +319,10 @@ export function createWebsocketHandler(
         }
 
         // Only a genuinely admitted turn may receive steering or continuations.
+        const isSubsequentTurn = ws.data.hasDispatchedTurn === true;
+        const previousModel = ws.data.lastModel;
+        ws.data.hasDispatchedTurn = true;
+        if (typeof frame.model === "string") ws.data.lastModel = frame.model;
         const advisorAdmissionPolicy = captureAdmissionPolicy(config, ws.data.admission);
         const finishActivity = ws.data.responsesActivity?.beginTurn(frame.input);
         const payload: Record<string, unknown> = { ...frame };
@@ -347,9 +354,10 @@ export function createWebsocketHandler(
             logged = true;
             addFinalRequestLog(requestId, start, logCtx, status, meta);
           };
-          const baseHeaders = ws.data.headers ?? new Headers();
-          const fwd = new Headers({ "content-type": "application/json" });
-          baseHeaders.forEach((value, key) => fwd.set(key, value));
+          const fwd = buildWsTurnForwardHeaders(ws.data.headers ?? new Headers(), frame, {
+            isSubsequentTurn,
+            previousModel,
+          });
           // A Remote Link socket hands the pipeline the create it parsed (#8600): serializing it into the request and
           // parsing it back would hold two more request-sized copies for the turn. Local sockets keep the request body.
           // turnBody is a shallow copy: preparation's in-place edits to nested input reach frame.input too, which the
@@ -382,13 +390,18 @@ export function createWebsocketHandler(
             // once closed or expired it stops backfilling the replay owner entirely.
             const retainedScope = ws.data.replayScope;
             const replayScope = retainedScope && connectionReplayScopeLive(retainedScope) ? retainedScope : undefined;
+            if ((retainedPrincipal?.clientPrincipalId && !replayPrincipal?.clientPrincipalId) || (retainedScope && !replayScope)) {
+              ws.data.acpResumeConnection?.lifetime.abort();
+            }
             const response = await handleResponses(req, config, logCtx, {
               advisorAdmissionPolicy,
               ...(wsAdmission ? { admission: wsAdmission } : {}),
               // Keep an empty holder after revocation: a different forwarded bearer
               // must not become this connection's retained replay owner.
               ...(replayPrincipal ? { replayPrincipal } : {}),
+              ...(!replayPrincipal && ws.data.shadowFollowLocalScope ? { shadowFollowLocalScope: ws.data.shadowFollowLocalScope } : {}),
               ...(replayScope ? { replayScope } : {}),
+              acpResumeConnection,
               forceEmptyResponseId: true,
               inboundTransport: "websocket",
               nativeControl,
@@ -498,6 +511,7 @@ export function createWebsocketHandler(
         // Close the connection scope before cancelling the turn so a late completion
         // write is refused; then drop every entry this socket still owns.
         releaseConnectionReplayScope(ws.data.replayScope);
+        ws.data.acpResumeConnection?.lifetime.abort();
         ws.data.replayScope = undefined;
         ws.data.cancel?.(); // RC2: abort the upstream when the client disconnects
       },

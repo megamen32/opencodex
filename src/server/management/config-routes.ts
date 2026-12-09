@@ -5,7 +5,8 @@ import { MAIN_ACCOUNT_HARD_LOCK_MIN_PERCENT } from "../../codex/quota-types";
 import { resolveMainAccountHardLockThresholds } from "../../codex/main-account-hard-lock";
 import { getMainAccountExternalUsageWarning } from "../../codex/main-account-external-usage";
 import { getObservedMainQuotaIdentityKey } from "../../codex/main-account-cache";
-import { compactionRoutingSchema, memoryModelsSchema, reasoningRetentionSchema } from "../../config/schema/leaf-validators";
+import { compactionAdditionalInstructionsSchema, compactionRoutingSchema, MAX_COMPACTION_ADDITIONAL_INSTRUCTIONS, memoryModelsSchema, reasoningRetentionSchema } from "../../config/schema/leaf-validators";
+import { routedCompactionPrompt } from "../../responses/compaction";
 import { agyAcpUnattendedTargetIssues } from "../../config/schema/agy-acp-references";
 import { compactionRecoverySchema } from "../../config/schema/compaction-recovery";
 import { mainAccountHardLockFallbackSchema } from "../../config/schema/main-account-hard-lock-fallback";
@@ -131,6 +132,7 @@ import {
 import type { OcxClaudeCodeConfig, OcxConfig, OcxCustomModel, OcxProviderConfig } from "../../types";
 import {
   normalizeShadowCallSourceModels,
+  shadowCallFollowConversationError,
   shadowCallSourceModelsError,
   shadowCallTargetError,
 } from "./shadow-call-validation";
@@ -168,6 +170,7 @@ function shadowCallSettingsResponse(config: OcxConfig) {
     model: sci.model ?? "",
     sourceModels: shadowSourceModels(sci.sourceModels),
     sourceModelOptions: shadowSourceModelOptions(sci.sourceModels),
+    followConversation: { ...sci.followConversation },
   };
 }
 
@@ -479,6 +482,14 @@ async function handleConfigRoutesImpl(ctx: ManagementContext): Promise<Response 
       codexClientCompaction: config.codexClientCompaction === true,
       codexDesktopSwitches: describeCodexDesktopSwitches(config, await observedCodexDesktopSwitchApply()),
       compactionRouting: config.compactionRouting ?? null,
+      compactionAdditionalInstructions: typeof config.compactionAdditionalInstructions === "string" && config.compactionAdditionalInstructions.trim()
+        ? config.compactionAdditionalInstructions.replace(/\r\n?/g, "\n")
+        : null,
+      routedCompactionPromptDefaults: {
+        standard: routedCompactionPrompt(false),
+        preservePrefix: routedCompactionPrompt(true),
+        maxAdditionalInstructionsLength: MAX_COMPACTION_ADDITIONAL_INSTRUCTIONS,
+      },
       compactionRecovery: config.compactionRecovery ?? null,
       reasoningRetention: config.reasoningRetention ?? null,
       // Absent means both phases keep their existing routes; the GUI renders that as "Off".
@@ -580,6 +591,7 @@ async function handleConfigRoutesImpl(ctx: ManagementContext): Promise<Response 
       codexReserveEnabled?: unknown;
       codexClientCompaction?: unknown;
       compactionRouting?: unknown;
+      compactionAdditionalInstructions?: unknown;
       compactionRecovery?: unknown;
       memoryModels?: unknown;
       reasoningRetention?: unknown;
@@ -601,10 +613,11 @@ async function handleConfigRoutesImpl(ctx: ManagementContext): Promise<Response 
       && body.codexReserveEnabled === undefined
       && body.codexClientCompaction === undefined
       && body.compactionRouting === undefined
+      && body.compactionAdditionalInstructions === undefined
       && body.compactionRecovery === undefined
       && body.reasoningRetention === undefined
       && body.memoryModels === undefined) {
-      return jsonResponse({ error: "provide codexAutoStart, replayRefusalRetryable, streamMode, appOwnedMemoryBudgetMb, codexAccountPickerEnabled, codexQuotaAutoRefresh, oauthOpenBrowser, showCodexCredits, ultraFastTier, fastRows, codexMainAccountHardLock, codexMainAccountHardLockThresholds, codexMainAccountHardLockFallback, codexDesktopAuthless, codexReserveEnabled, codexClientCompaction, compactionRouting, compactionRecovery, reasoningRetention, or memoryModels" }, 400);
+      return jsonResponse({ error: "provide codexAutoStart, replayRefusalRetryable, streamMode, appOwnedMemoryBudgetMb, codexAccountPickerEnabled, codexQuotaAutoRefresh, oauthOpenBrowser, showCodexCredits, ultraFastTier, fastRows, codexMainAccountHardLock, codexMainAccountHardLockThresholds, codexMainAccountHardLockFallback, codexDesktopAuthless, codexReserveEnabled, codexClientCompaction, compactionRouting, compactionAdditionalInstructions, compactionRecovery, reasoningRetention, or memoryModels" }, 400);
     }
     if (body.codexAutoStart !== undefined && typeof body.codexAutoStart !== "boolean") {
       return jsonResponse({ error: "codexAutoStart boolean is required" }, 400);
@@ -661,6 +674,12 @@ async function handleConfigRoutesImpl(ctx: ManagementContext): Promise<Response 
     }
     if (body.codexClientCompaction !== undefined && typeof body.codexClientCompaction !== "boolean") {
       return jsonResponse({ error: "codexClientCompaction boolean is required" }, 400);
+    }
+    const compactionAdditionalInstructions = body.compactionAdditionalInstructions == null
+      ? body.compactionAdditionalInstructions
+      : compactionAdditionalInstructionsSchema.safeParse(body.compactionAdditionalInstructions);
+    if (compactionAdditionalInstructions != null && !compactionAdditionalInstructions.success) {
+      return jsonResponse({ error: `compactionAdditionalInstructions requires a string of at most ${MAX_COMPACTION_ADDITIONAL_INSTRUCTIONS} characters` }, 400);
     }
     const compactionRouting = body.compactionRouting == null
       ? body.compactionRouting
@@ -735,7 +754,7 @@ async function handleConfigRoutesImpl(ctx: ManagementContext): Promise<Response 
       const reserveWasEnabled = isCodexReserveEnabled(config);
       const clientCompactionWasEnabled = config.codexClientCompaction === true;
       const fastRowsWasEnabled = config.fastRows !== false;
-      const restoreCompactionRouting = captureConfigTopLevelRollback(config, ["compactionRouting", "compactionRecovery", "memoryModels", "reasoningRetention"]);
+      const restoreCompactionRouting = captureConfigTopLevelRollback(config, ["compactionRouting", "compactionAdditionalInstructions", "compactionRecovery", "memoryModels", "reasoningRetention"]);
       const restoreReplayRefusalRetryable = captureConfigTopLevelRollback(config, ["replayRefusalRetryable"]);
       const previousSettings = {
         codexAutoStart: config.codexAutoStart,
@@ -824,6 +843,11 @@ async function handleConfigRoutesImpl(ctx: ManagementContext): Promise<Response 
         else if (body.codexClientCompaction === false) deleteConfigTopLevelKey(config, "codexClientCompaction");
         if (compactionRouting === null) deleteConfigTopLevelKey(config, "compactionRouting");
         else if (compactionRouting?.success) config.compactionRouting = compactionRouting.data;
+        if (compactionAdditionalInstructions === null || (compactionAdditionalInstructions?.success && !compactionAdditionalInstructions.data.trim())) {
+          deleteConfigTopLevelKey(config, "compactionAdditionalInstructions");
+        } else if (compactionAdditionalInstructions?.success) {
+          config.compactionAdditionalInstructions = compactionAdditionalInstructions.data;
+        }
         if (compactionRecovery === null) deleteConfigTopLevelKey(config, "compactionRecovery");
         else if (compactionRecovery?.success) config.compactionRecovery = compactionRecovery.data;
         if (reasoningRetention === null) deleteConfigTopLevelKey(config, "reasoningRetention");
@@ -853,67 +877,67 @@ async function handleConfigRoutesImpl(ctx: ManagementContext): Promise<Response 
         fastRowsChanged = fastRowsWasEnabled !== fastRowsIsEnabled;
         desktopSwitchesChanged = authlessWasEnabled !== authlessIsEnabled || clientCompactionWasEnabled !== clientCompactionIsEnabled;
       } catch (error) {
-        if (previousSettings.hasCodexAutoStart) config.codexAutoStart = previousSettings.codexAutoStart;
-        else deleteConfigTopLevelKey(config, "codexAutoStart");
-        if (previousSettings.hasStreamMode) config.streamMode = previousSettings.streamMode;
-        else deleteConfigTopLevelKey(config, "streamMode");
-        if (previousSettings.hasAppOwnedMemoryBudgetMb) {
-          config.appOwnedMemoryBudgetMb = previousSettings.appOwnedMemoryBudgetMb;
-        } else deleteConfigTopLevelKey(config, "appOwnedMemoryBudgetMb");
-        if (previousSettings.hasCodexAccountNamespaces) {
-          config.codexAccountNamespaces = previousSettings.codexAccountNamespaces;
-        } else deleteConfigTopLevelKey(config, "codexAccountNamespaces");
-        if (previousSettings.hasCodexAccountPickerEnabled) {
-          config.codexAccountPickerEnabled = previousSettings.codexAccountPickerEnabled;
-        } else deleteConfigTopLevelKey(config, "codexAccountPickerEnabled");
-        if (previousSettings.hasCodexQuotaAutoRefresh) {
-          config.codexQuotaAutoRefresh = previousSettings.codexQuotaAutoRefresh;
-        } else deleteConfigTopLevelKey(config, "codexQuotaAutoRefresh");
-        if (previousSettings.hasShowCodexCredits) config.showCodexCredits = previousSettings.showCodexCredits;
-        else deleteConfigTopLevelKey(config, "showCodexCredits");
-        if (previousSettings.hasOauthOpenBrowser) {
-          config.oauthOpenBrowser = previousSettings.oauthOpenBrowser;
-        } else deleteConfigTopLevelKey(config, "oauthOpenBrowser");
-        if (previousSettings.hasUltraFastTier) {
-          config.ultraFastTier = previousSettings.ultraFastTier;
-        } else deleteConfigTopLevelKey(config, "ultraFastTier");
-        if (previousSettings.hasFastRows) {
-          config.fastRows = previousSettings.fastRows;
-        } else deleteConfigTopLevelKey(config, "fastRows");
-        if (previousSettings.hasCodexMainAccountHardLockThresholds) {
-          config.codexMainAccountHardLockThresholds = previousSettings.codexMainAccountHardLockThresholds;
-        } else deleteConfigTopLevelKey(config, "codexMainAccountHardLockThresholds");
-        if (previousSettings.hasCodexMainAccountHardLock) {
-          config.codexMainAccountHardLock = previousSettings.codexMainAccountHardLock;
-        } else deleteConfigTopLevelKey(config, "codexMainAccountHardLock");
-        if (previousSettings.hasCodexMainAccountHardLockFallback) {
-          config.codexMainAccountHardLockFallback = previousSettings.codexMainAccountHardLockFallback;
-        } else deleteConfigTopLevelKey(config, "codexMainAccountHardLockFallback");
-        if (previousSettings.hasCodexDesktopAuthless) {
-          config.codexDesktopAuthless = previousSettings.codexDesktopAuthless;
-        } else deleteConfigTopLevelKey(config, "codexDesktopAuthless");
-        // Once the file was published it is the authority: adopt its Reserve fields, since the
-        // failure may have come before the writer adopted the projection it wrote.
+        // Once the file was published it is the authority; rolling the live object back or recording
+        // absent-field deletions would let the next save overwrite what disk already holds.
         if (error instanceof ConfigWritePublishedError) {
           const published = readConfigFileSnapshot();
           if (published.diagnostics.source === "file") adoptReserveCapabilityMigration(config, published.diagnostics.config);
         } else {
+          if (previousSettings.hasCodexAutoStart) config.codexAutoStart = previousSettings.codexAutoStart;
+          else deleteConfigTopLevelKey(config, "codexAutoStart");
+          if (previousSettings.hasStreamMode) config.streamMode = previousSettings.streamMode;
+          else deleteConfigTopLevelKey(config, "streamMode");
+          if (previousSettings.hasAppOwnedMemoryBudgetMb) {
+            config.appOwnedMemoryBudgetMb = previousSettings.appOwnedMemoryBudgetMb;
+          } else deleteConfigTopLevelKey(config, "appOwnedMemoryBudgetMb");
+          if (previousSettings.hasCodexAccountNamespaces) {
+            config.codexAccountNamespaces = previousSettings.codexAccountNamespaces;
+          } else deleteConfigTopLevelKey(config, "codexAccountNamespaces");
+          if (previousSettings.hasCodexAccountPickerEnabled) {
+            config.codexAccountPickerEnabled = previousSettings.codexAccountPickerEnabled;
+          } else deleteConfigTopLevelKey(config, "codexAccountPickerEnabled");
+          if (previousSettings.hasCodexQuotaAutoRefresh) {
+            config.codexQuotaAutoRefresh = previousSettings.codexQuotaAutoRefresh;
+          } else deleteConfigTopLevelKey(config, "codexQuotaAutoRefresh");
+          if (previousSettings.hasShowCodexCredits) config.showCodexCredits = previousSettings.showCodexCredits;
+          else deleteConfigTopLevelKey(config, "showCodexCredits");
+          if (previousSettings.hasOauthOpenBrowser) {
+            config.oauthOpenBrowser = previousSettings.oauthOpenBrowser;
+          } else deleteConfigTopLevelKey(config, "oauthOpenBrowser");
+          if (previousSettings.hasUltraFastTier) {
+            config.ultraFastTier = previousSettings.ultraFastTier;
+          } else deleteConfigTopLevelKey(config, "ultraFastTier");
+          if (previousSettings.hasFastRows) {
+            config.fastRows = previousSettings.fastRows;
+          } else deleteConfigTopLevelKey(config, "fastRows");
+          if (previousSettings.hasCodexMainAccountHardLockThresholds) {
+            config.codexMainAccountHardLockThresholds = previousSettings.codexMainAccountHardLockThresholds;
+          } else deleteConfigTopLevelKey(config, "codexMainAccountHardLockThresholds");
+          if (previousSettings.hasCodexMainAccountHardLock) {
+            config.codexMainAccountHardLock = previousSettings.codexMainAccountHardLock;
+          } else deleteConfigTopLevelKey(config, "codexMainAccountHardLock");
+          if (previousSettings.hasCodexMainAccountHardLockFallback) {
+            config.codexMainAccountHardLockFallback = previousSettings.codexMainAccountHardLockFallback;
+          } else deleteConfigTopLevelKey(config, "codexMainAccountHardLockFallback");
+          if (previousSettings.hasCodexDesktopAuthless) {
+            config.codexDesktopAuthless = previousSettings.codexDesktopAuthless;
+          } else deleteConfigTopLevelKey(config, "codexDesktopAuthless");
           if (previousSettings.hasCodexReserveEnabled) config.codexReserveEnabled = previousSettings.codexReserveEnabled;
           else deleteConfigTopLevelKey(config, "codexReserveEnabled");
           if (previousSettings.hasCodexReserveMigration) config.codexReserveMigration = previousSettings.codexReserveMigration;
           else deleteConfigTopLevelKey(config, "codexReserveMigration");
+          if (previousSettings.hasCodexClientCompaction) {
+            config.codexClientCompaction = previousSettings.codexClientCompaction;
+          } else deleteConfigTopLevelKey(config, "codexClientCompaction");
+          restoreCompactionRouting();
         }
-        if (previousSettings.hasCodexClientCompaction) {
-          config.codexClientCompaction = previousSettings.codexClientCompaction;
-        } else deleteConfigTopLevelKey(config, "codexClientCompaction");
-        restoreCompactionRouting();
         if (error instanceof ConfigWritePublishedError) {
           const published = readConfigFileSnapshot();
           if (published.diagnostics.source === "file") {
             const flag = published.diagnostics.config.replayRefusalRetryable;
             if (flag === undefined) deleteConfigTopLevelKey(config, "replayRefusalRetryable");
             else config.replayRefusalRetryable = flag;
-          } else restoreReplayRefusalRetryable();
+          }
         } else restoreReplayRefusalRetryable();
         setReplayRefusalRetryable(config.replayRefusalRetryable === true);
         throw error;
@@ -969,6 +993,9 @@ async function handleConfigRoutesImpl(ctx: ManagementContext): Promise<Response 
       codexClientCompaction: clientCompactionIsEnabled,
       codexDesktopSwitches,
       compactionRouting: config.compactionRouting ?? null,
+      compactionAdditionalInstructions: typeof config.compactionAdditionalInstructions === "string" && config.compactionAdditionalInstructions.trim()
+        ? config.compactionAdditionalInstructions.replace(/\r\n?/g, "\n")
+        : null,
       compactionRecovery: config.compactionRecovery ?? null,
       reasoningRetention: config.reasoningRetention ?? null,
       // The panel re-reads its own save response, so a missing block would render both
@@ -1402,7 +1429,7 @@ async function handleConfigRoutesImpl(ctx: ManagementContext): Promise<Response 
     let raw: unknown;
     try { raw = await readManagementJsonBody(req); } catch (error) { rethrowManagementBodyTooLarge(error); return jsonResponse({ error: "invalid JSON body" }, 400); }
     if (!isPlainRecord(raw)) return jsonResponse({ error: "body must be a JSON object" }, 400);
-    const body = raw as { enabled?: unknown; model?: unknown; sourceModels?: unknown };
+    const body = raw as { enabled?: unknown; model?: unknown; sourceModels?: unknown; followConversation?: unknown };
     if (body.enabled !== undefined && typeof body.enabled !== "boolean") {
       return jsonResponse({ error: "enabled must be a boolean" }, 400);
     }
@@ -1413,6 +1440,12 @@ async function handleConfigRoutesImpl(ctx: ManagementContext): Promise<Response 
       const sourceModelsError = body.sourceModels === undefined ? null : shadowCallSourceModelsError(body.sourceModels);
       if (sourceModelsError) {
         return jsonResponse({ error: sourceModelsError, code: "shadow_call_source_invalid" }, 400);
+      }
+      // null clears the map; an object replaces it whole (#9096).
+      const followConversationError = body.followConversation === undefined || body.followConversation === null
+        ? null : shadowCallFollowConversationError(config, body.followConversation);
+      if (followConversationError) {
+        return jsonResponse({ error: followConversationError, code: "shadow_call_follow_invalid" }, 400);
       }
       const nextSourceModels = body.sourceModels === undefined
         ? undefined
@@ -1439,6 +1472,11 @@ async function handleConfigRoutesImpl(ctx: ManagementContext): Promise<Response 
           // versions can move the defaults without pinning them here.
           if (isDefaultShadowSourceModels(nextSourceModels)) delete config.shadowCallIntercept.sourceModels;
           else config.shadowCallIntercept.sourceModels = nextSourceModels;
+        }
+        if (body.followConversation !== undefined) {
+          const followConversation = (body.followConversation ?? {}) as Record<string, string>;
+          if (Object.keys(followConversation).length === 0) delete config.shadowCallIntercept.followConversation;
+          else config.shadowCallIntercept.followConversation = { ...followConversation };
         }
         (deps.saveConfigPreservingClaudeCode ?? saveConfigPreservingClaudeCode)(config);
       } catch (error) {

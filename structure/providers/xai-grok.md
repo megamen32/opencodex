@@ -28,7 +28,8 @@ tool-result repair), or a `previous_response_id` continuation whose history live
 merely starts with a result or error marker, such as `[Tool Result] shows the build passed.`, is an
 answer and reaches the client whole (`tests/adapters/tool-envelope-echo-whole-line.test.ts`). The same filter preserves leading prose and
 normalizes text-done events, completed snapshots, non-streaming JSON, and the stored
-continuation snapshot. It does not rotate an xAI upstream conversation.
+continuation snapshot. It does not rotate an xAI upstream conversation. Stream text and pending
+delta metadata share the request's translator budget until relay teardown. Only cumulative streams retain a raw snapshot cursor.
 The shared [pending-line bound](../transports/byte-accounting.md#stream-buffer-accounting) fails
 with `translation_buffer_limit` before a refused turn enters continuation state. Buffered JSON
 returns 502 instead of falling back to the original body; an SSE rewrite propagates the budget
@@ -85,8 +86,12 @@ Privacy Mode.
 Chat and Responses preserve the 403 permission envelope and record an upstream account-policy
 refusal. The refusal leaves pause and reauthentication state intact. A 403 with the exact marker
 on an operator-granted reset replacement also returns the fixed guidance on both Responses paths
-and keeps the response non-replayable. An exact upstream `x-should-retry: false` survives the
-fixed response and combo reconstruction. Cancellation during the replacement body read returns
+and keeps the response non-replayable. Native reset selection accepts a confirmed Legacy 403
+with or without `x-should-retry: false`. After the stream commits its headers, the replacement
+delivers `permission_denied` and the fixed guidance in `response.failed` with
+`response.retryable: false`. An explicit replay-refusal code takes precedence over the privacy
+marker. An exact upstream `x-should-retry: false` survives HTTP projection and combo
+reconstruction. Cancellation during the replacement body read returns
 a non-replayable 499. Replayable Responses combo refusals use the existing HTTP 403 failover
 eligibility with no cooldown from the account's privacy setting. On exhaustion, confirmed
 context-window and applicable quota verdicts take precedence over the fixed guidance. Wrapped,
