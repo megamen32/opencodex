@@ -1,0 +1,4 @@
+{
+  "adaptive-concurrency-shadow.test.ts": "lib",
+  "codex-recovery-retry-contract.test.ts": "codex-integration"
+}

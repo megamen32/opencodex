@@ -1,5 +1,6 @@
 import type { QuotaFailureCode, QuotaUnknownReason } from "../../../../src/providers/quota-types";
 import type { AccountPauseEvidence } from "../../../../src/types/account-auto-pause";
+import type { OpenRouterProviderRouting } from "../../../../src/providers/openrouter-routing-contract";
 /**
  * provider-workspace/types.ts — shared view-model types for the Providers
  * workspace shell/rail/detail (WP080a). Data shapes only; no React.
@@ -152,15 +153,20 @@ export type ProviderUpdatePatch = {
   allowPrivateNetwork?: boolean;
   preserveResponsesReasoningContent?: boolean;
   liveModels?: boolean;
-  transientRetryOn5xx?: { enabled?: boolean; attempts?: number; holdMaxMs?: number; waitForRecovery?: boolean } | null;
+  transientRetryOn5xx?: { enabled?: boolean; attempts?: number; holdMaxMs?: number; waitForRecovery?: boolean; overloadBackoff?: "extended" } | null;
   retryOn429?: WorkspaceItem["retryOn429"] | null;
   retryOnReset?: WorkspaceItem["retryOnReset"] | null;
   upstreamHttpVersion?: "auto" | "http1.1" | "h1" | "http2" | "h2" | null;
   requestPacing?: WorkspaceItem["requestPacing"] | null;
   /** Dedicated field: the API PATCHes it alone for the canonical `openai` provider. */
   codexAccountMode?: "direct" | "pool";
+  codexDaybreakModel?: string | null;
   /** Management-only write that atomically owns the two supported xAI Grok adapter rows. */
   xaiResponsesOptIn?: boolean;
+  /** Provider-wide OpenRouter routing preference; null clears it. */
+  openRouterRouting?: OpenRouterProviderRouting | null;
+  /** Merged per model: an entry replaces that model's rule, a null entry removes it. */
+  modelOpenRouterRouting?: Record<string, OpenRouterProviderRouting | null> | null;
 };
 
 export type ProviderUpdateResult = {

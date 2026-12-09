@@ -1,3 +1,4 @@
+import { recordUpstreamReplayVerdict } from "../lib/turn-replay-receipt";
 import { sealCredentialRefusal } from "./credential-recovery-attempt";
 import { MessagesSseFrameContext, messagesSseEchoRenamedError, messagesSseFrameHooks } from "../lib/messages-sse-error-presentation";
 import { createMessagesSseErrorFilter } from "./messages-sse-error-filter";
@@ -62,13 +63,17 @@ import {
   SendBudgetExhaustedError,
   fetchWithResetRetry,
   fetchWithTransientRetry,
+  hasUpstreamReplayRefusal,
   isNonReplayableResponse,
+  carryReplayRefusalToClient, isAutomaticReplayBlocked,
   isReplayRefusalResponse,
+  hasExplicitClientReplayVeto,
+  observedReplayRefusalCode,
   isTransientUpstreamStatus,
   markResponseNonReplayable,
   prepareSameTarget429Wait,
+  replayRefusalBodyVerdict,
   replayRefusedStatus,
-  retainReplayRefusal,
   UpstreamRetryEvidenceError,
   TRANSIENT_RETRY_MAX_ATTEMPTS,
   type UpstreamSendRecovery,
@@ -137,6 +142,7 @@ import {
   type RequestLogContext,
 } from "./request-log";
 import { recordKeyAttemptFailure } from "./request-log-key-failure";
+import { recordObservedServedModel } from "../usage/log";
 import { fetchWithHeaderTimeout, physicalSendObserverInit, providerFetch, safeHostLabel, sendWithConnectionPolicy } from "./responses/fetch-helpers";
 import { isLocalUpstream } from "../lib/local-upstream";
 import { resolveConnectTimeoutMs, resolveJsonBodyReadTimeoutMs } from "../stall-timeout";
@@ -149,6 +155,7 @@ import { sseFieldValue } from "../lib/sse-decoder";
 import { admissionModelDeniedResponse, projectAdmissionModelDeniedLog, type AdmissionModelScope } from "./admission-model-scope";
 import { nativeMessagesToolScopeDenial } from "./messages-native-scope";
 import { retainUpstreamMessagesRequestId } from "./messages-response-headers";
+import { runInTurnReplayIngress } from "../lib/turn-replay-gate";
 
 export {
   isNativeMessagesRouteEligible,
@@ -276,7 +283,11 @@ function observeNativeMessagesChunks(
 const MODEL_ECHO_SCAN_BYTES = 64 * 1024;
 
 /** The `message_start` frame with `message.model` set to `model`, or undefined for any other frame. */
-function messageStartWithModel(frame: string, model: string): { text: string; canonicalError: boolean } | undefined {
+function messageStartWithModel(
+  frame: string,
+  model: string,
+  observeUpstreamModel?: (upstreamModel: unknown) => void,
+): { text: string; canonicalError: boolean } | undefined {
   const lines = frame.split(/\r\n|\r|\n/);
   const data = lines
     .map(line => sseFieldValue(line, "data"))
@@ -286,6 +297,8 @@ function messageStartWithModel(frame: string, model: string): { text: string; ca
   let parsed: unknown;
   try { parsed = JSON.parse(data); } catch { return undefined; }
   if (!isRec(parsed) || parsed.type !== "message_start" || !isRec(parsed.message)) return undefined;
+  // The upstream's own model is read before the client's selector overwrites it.
+  observeUpstreamModel?.(parsed.message.model);
   parsed.message.model = model;
   const replacement = `data: ${JSON.stringify(parsed)}`;
   // Keep the original canonical framing for error-tagged starts. The final filter
@@ -311,7 +324,12 @@ function messageStartWithModel(frame: string, model: string): { text: string; ca
  * (`responsesSseToAnthropicSse` is given the requested model). Works on bytes: frames before and
  * including `message_start` are split on the blank line, and everything after is relayed as is.
  */
-export function echoRequestedModel(body: ReadableStream<Uint8Array>, model: string, frames: MessagesSseFrameContext): ReadableStream<Uint8Array> {
+export function echoRequestedModel(
+  body: ReadableStream<Uint8Array>,
+  model: string,
+  frames: MessagesSseFrameContext,
+  observeUpstreamModel?: (upstreamModel: unknown) => void,
+): ReadableStream<Uint8Array> {
   const reader = body.getReader();
   const encoder = new TextEncoder();
   const decoder = new TextDecoder();
@@ -389,7 +407,7 @@ export function echoRequestedModel(body: ReadableStream<Uint8Array>, model: stri
           start = end;
           index = end;
           const decoded = decoder.decode(frame);
-          const rewritten = messageStartWithModel(decoded, model);
+          const rewritten = messageStartWithModel(decoded, model, observeUpstreamModel);
           // A bare CR completes the frame now. A later LF belongs to that same delimiter.
           if (endsOnCr) {
             if (end - carried === value.byteLength) {
@@ -464,6 +482,12 @@ async function prepareNativeBody(body: Rec, signal: AbortSignal): Promise<void> 
  * Deliberately not `async`: an extra await turn changes when the relayed stream is first pulled.
  */
 export function handleNativeMessages(options: HandleNativeMessagesOptions): Promise<Response> {
+  // One replay seal for every send of this logical request (src/lib/turn-replay-gate.ts).
+  // run() is synchronous, so the first pull of the relayed stream is unchanged.
+  return runInTurnReplayIngress(() => handleNativeMessagesInTurn(options));
+}
+
+function handleNativeMessagesInTurn(options: HandleNativeMessagesOptions): Promise<Response> {
   const { logCtx, logIds, route } = options;
   const attemptHandle = beginInferenceAttempt(logCtx, { provider: route.providerName, model: route.modelId, adapter: "anthropic" });
   const finalLog = createFinalRequestLog(logIds, logCtx);
@@ -766,7 +790,7 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
     }
     const fetchWithPolicy = requestTransientPolicy ? fetchWithTransientRetry : fetchWithResetRetry;
     const request = activeRequest;
-    return await fetchWithPolicy(
+    const response = await fetchWithPolicy(
       (transportRecovery?: UpstreamSendRecovery) => fetchWithHeaderTimeout(
         request.url,
         applyUpstreamRecoveryInit({ method: "POST", headers: request.headers, body: request.body }, transportRecovery),
@@ -776,6 +800,7 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
         providerFetch(activeProvider, undefined, {
           providerName: route.providerName,
           modelId: route.modelId,
+          turnReplayBodyTap: false,
           onPhysicalDispatch: options.sendBudget && options.comboDispatchPermit ? () => {
             if (!physicalBudget.spendEnforced) {
               // As native Chat: an observe-only start was already claimed before the send.
@@ -907,7 +932,6 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
             distributedResponseOwnsKey = ownsDistributedKey;
             const failureStatus = dispatched.status;
             pendingDistributedFailure = selection?.distributed && ownsDistributedKey && (failureStatus === 401 || failureStatus === 429)
-              && !isNonReplayableResponse(dispatched)
               ? () => { recordDistributedResponseFailure(dispatched, config, route.providerName, req.signal); }
               : undefined;
             if (!dispatched.ok) await recordKeyAttemptFailure(logCtx, dispatched, init.signal ?? upstream.signal);
@@ -926,6 +950,9 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
           : {}),
       },
     );
+    // Reset-only sends and statuses outside the transient ladder can also reach rotation.
+    await hasUpstreamReplayRefusal(response, upstream.signal, { requireCompleteBody: true });
+    return response;
   };
   const discard = (response: Response) => {
     try { void response.body?.cancel().catch(() => {}); } catch { /* already closed */ }
@@ -943,7 +970,7 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
     const recoveryPasses = activeProvider._apiKeyAttempt?.distributed ? activeProvider.apiKeyPool?.length ?? 1 : 1;
     for (let pass = 0; ; pass++) {
       const priorResponse = response;
-      for (; wasAccountAutoPaused(response) && !oauthBinding && config.providers[route.providerName]?.apiKey && autoPauseMoves < 3 && keySendAvailable(); autoPauseMoves++) {
+      for (; !isAutomaticReplayBlocked(response) && wasAccountAutoPaused(response) && !oauthBinding && config.providers[route.providerName]?.apiKey && autoPauseMoves < 3 && keySendAvailable(); autoPauseMoves++) {
         const fresh = resolveCurrentProviderApiKeyTransport(config, route.providerName, { ...activeProvider, _apiKeyAttempt: undefined });
         const next = fresh && (selectProactiveApiKeyTransport(config, route.providerName, fresh) ?? fresh);
         if (!next) break;
@@ -954,7 +981,7 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
       }
 
       // A credential-scoped 401 on a static key pool says nothing about the sibling keys.
-      while (response.status === 401 && distributedResponseOwnsKey && hasKeyPoolFailover(activeProvider) && keySendAvailable()) {
+      while (response.status === 401 && !isAutomaticReplayBlocked(response) && distributedResponseOwnsKey && hasKeyPoolFailover(activeProvider) && keySendAvailable()) {
         const rotated = rotateProviderTransportOn401(config, route.providerName, activeProvider, {
           now: Date.now(),
           attemptedKey: activeProvider.apiKey,
@@ -967,7 +994,7 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
         rebuildFor(rotated);
         response = await send("key-401");
       }
-      while ((response.status === 400 || response.status === 402) && distributedResponseOwnsKey && hasKeyPoolFailover(activeProvider)) {
+      while ((response.status === 400 || response.status === 402) && !isAutomaticReplayBlocked(response) && distributedResponseOwnsKey && hasKeyPoolFailover(activeProvider)) {
         const rotated = await rotateAnthropicBillingKeyOnResponse(response, config, route.providerName, activeProvider, { signal: upstream.signal });
         if (!rotated) break;
         billingRecoveryActive = true;
@@ -982,7 +1009,7 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
       while (
         response.status === 429
         && distributedResponseOwnsKey
-        && !isNonReplayableResponse(response)
+        && !isAutomaticReplayBlocked(response)
         && retryPolicy && providerAffinityGenerationIsCurrent(config, route.providerName, activeProvider)
         && retries < retryPolicy.attempts
         && keySendAvailable()
@@ -996,7 +1023,7 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
         if (upstream.signal.aborted) throw upstream.signal.reason;
         response = await send("rate-limit-429");
       }
-      while (response.status === 429 && distributedResponseOwnsKey && !isNonReplayableResponse(response) && hasKeyPoolFailover(activeProvider)) {
+      while (response.status === 429 && distributedResponseOwnsKey && !isAutomaticReplayBlocked(response) && hasKeyPoolFailover(activeProvider)) {
         const rotated = rotateProviderTransportOn429(config, route.providerName, activeProvider, {
           retryAfter: response.headers.get("retry-after"),
           now: Date.now(),
@@ -1012,7 +1039,7 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
         rebuildFor(rotated);
         response = await send("key-429");
       }
-      if (response === priorResponse || isNonReplayableResponse(response) || !keySendAvailable()) break;
+      if (response === priorResponse || isAutomaticReplayBlocked(response) || !keySendAvailable()) break;
       // Billing class transitions share the physical-send ceiling; distributed-only
       // transitions additionally retain their original bounded pool-pass allowance.
       if (wasAccountAutoPaused(response) && autoPauseMoves < 3) continue;
@@ -1102,7 +1129,7 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
 
   // The last pool account refused on spent quota and rotation found no replacement: answer the
   // usage limit with its reset (#6991), as the bridge lane does, not the upstream "try again later".
-  const poolUsageLimit = response.status === 429 && oauthBinding
+  const poolUsageLimit = response.status === 429 && oauthBinding && !isAutomaticReplayBlocked(response)
     ? anthropicRoutingFor(nativeInstance!).anthropicPoolUsageLimitAfterRefusal(Date.now(), oauthBinding.routeDecision, route.modelId)
     : null;
   if (poolUsageLimit) {
@@ -1144,7 +1171,8 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
       ? restoreOAuthToolNamesInSse(observed, activeRequest.oauthToolNames, translatorBudget)
       : observed;
     const frames = new MessagesSseFrameContext();
-    const echoed = echoRequestedModel(renamed, options.echoModel ?? requestedModel, frames);
+    const echoed = echoRequestedModel(renamed, options.echoModel ?? requestedModel, frames,
+      upstreamModel => recordObservedServedModel(logCtx, upstreamModel));
     let toolRefusal: string | undefined;
     const source = clientDeclaredEmptyToolCatalog
       ? guardNativeMessagesEmptyToolCatalog(echoed, translatorBudget, message => {
@@ -1299,6 +1327,8 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
   } catch {
     return fail(502, "upstream returned malformed Messages JSON", "api_error");
   }
+  // Without the body tap, this read is where the turn learns of a body veto.
+  recordUpstreamReplayVerdict(parsedMessage);
   if (!isRec(parsedMessage) || parsedMessage.type !== "message") {
     return fail(502, "upstream response was not a Messages result", "api_error");
   }
@@ -1320,6 +1350,8 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
     }
     throw error;
   }
+  // Record the upstream's own model before the client's selector replaces it below.
+  recordObservedServedModel(logCtx, message.model);
   // The client's selector, not the wire id, as the translated lane answers.
   message.model = options.echoModel ?? requestedModel;
   const serialized = JSON.stringify(message);
@@ -1386,20 +1418,24 @@ function nativeMessagesErrorResponse(response: Response, bodyText: string, finis
     message,
   );
   const safeMessage = redactSecretString(classified.message);
-  const replayRefusal = isReplayRefusalResponse(response);
+  const verdict = replayRefusalBodyVerdict(bodyText);
+  const replayCode = observedReplayRefusalCode(response) ?? verdict.refusalCode
+    ?? (isReplayRefusalResponse(response) ? UPSTREAM_RESET_REPLAY_REFUSED_CODE : undefined);
+  const replayRefusal = replayCode !== undefined;
+  const explicitVeto = hasExplicitClientReplayVeto(response) || verdict.explicitVeto;
   const transient = !replayRefusal && isTransientUpstreamStatus(response.status);
-  const status = replayRefusal ? replayRefusedStatus() : transient ? 529 : response.status;
+  const status = replayRefusal ? replayRefusedStatus(replayCode, explicitVeto) : transient ? 529 : response.status;
   const upstreamRetryAfter = response.headers.get("retry-after");
-  const retryAfter = replayRefusal
+  const retryAfter = replayRefusal || explicitVeto
     ? undefined
     : resolveClientRetryAfter({ status: response.status, message: safeMessage, upstreamRetryAfter })
       ?? (upstreamRetryAfter?.trim() === "0" ? "0" : undefined);
-  finishLog(response.status, safeMessage);
+  finishLog(replayRefusal ? status : response.status, safeMessage);
   const headers = new Headers({ "Content-Type": "application/json" });
   const clientRetryAfter = formatClientRetryAfter(retryAfter);
   if (clientRetryAfter) headers.set("Retry-After", clientRetryAfter);
   else if (transient) headers.set("Retry-After", "2");
-  if (replayRefusal) applyReplayRefusalClientHeaders(headers);
+  if (replayRefusal || explicitVeto) applyReplayRefusalClientHeaders(headers, replayCode, explicitVeto);
   // The native envelope keeps its shape (no added code); only an overflow's wording changes, so
   // Claude Code recognizes it and compacts (010).
   // Only a 400/413 refusal: the shared classifier also files a 429 "too many tokens per minute"
@@ -1411,18 +1447,18 @@ function nativeMessagesErrorResponse(response: Response, bodyText: string, finis
   const legacy = anthropicErrorBody(status,
     legacyOverflow ? claudePromptTooLongMessage(safeMessage) : safeMessage,
     transient ? "overloaded_error" : upstreamType,
-    replayRefusal ? UPSTREAM_RESET_REPLAY_REFUSED_CODE : undefined,
+    replayCode,
   );
-  const overflow = messagesOverflowPresentation((legacy.error as Rec).message);
+  const overflow = !replayRefusal && messagesOverflowPresentation((legacy.error as Rec).message);
   const out = new Response(JSON.stringify(ownedAnthropicErrorPayload({
     status, type: transient ? "overloaded_error" : upstreamType,
-    code: replayRefusal ? UPSTREAM_RESET_REPLAY_REFUSED_CODE : undefined,
+    code: replayCode,
     evidence: { status: response.status, type: upstreamType, code: upstreamCode, message: safeMessage }, overflow,
     ...(replayRefusal ? { contract: "replay_refused" as const } : {}),
     ...(clientZenMessage === undefined ? {} : { localError: markProxyError({ message: clientZenMessage }) }),
   })), { status, headers });
   attachComboFailureEvidence(out, JSON.stringify(legacy));
-  return replayRefusal ? retainReplayRefusal(out) : out;
+  return carryReplayRefusalToClient(response, out);
 }
 
 /**

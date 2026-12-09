@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -46,9 +46,12 @@ class FakeWebSocket {
   static instances: FakeWebSocket[] = [];
   static plan: Step[] = [];
   static onAbortStep: (() => void) | undefined;
+  /** Runs just before a refusal frame, e.g. to make the upstream's queueing take time. */
+  static beforeRefusal: (() => void) | undefined;
   url: string;
   headers: Headers;
   sent: string[] = [];
+  readonly openedAt = performance.now();
   closed = false;
   listeners = new Map<string, Listener[]>();
 
@@ -115,6 +118,7 @@ class FakeWebSocket {
         error: { code: "server_is_overloaded", message: "Our servers are currently overloaded." } } });
       return;
     }
+    FakeWebSocket.beforeRefusal?.();
     if (step === "heartbeat-bare-then-refuse") {
       // The field shape: the sequence marker on the heartbeat, then a refusal whose code alone
       // identifies the overload with no numeric wrapper status.
@@ -192,6 +196,7 @@ beforeEach(() => {
   FakeWebSocket.instances = [];
   FakeWebSocket.plan = [];
   FakeWebSocket.onAbortStep = undefined;
+  FakeWebSocket.beforeRefusal = undefined;
   globalThis.WebSocket = FakeWebSocket as unknown as typeof WebSocket;
   // Every send must ride the WebSocket; an HTTP send here is a failure of the test's premise.
   globalThis.fetch = (async () => { throw new Error("unexpected HTTP send"); }) as unknown as typeof fetch;
@@ -314,7 +319,7 @@ describe("pooled native Codex recovers a pre-output upstream refusal (#6969)", (
       const config = poolConfig();
       const provider = config.providers.openai!;
       provider.codexAccountMode = mode;
-      if (mode === "direct") provider.transientRetryOn5xx = { attempts: 3 };
+      if (mode === "direct") provider.transientRetryOn5xx = { attempts: 3, overloadBackoff: "extended" };
       FakeWebSocket.plan = [step, "ok"];
 
       const { response, body } = await send(config);
@@ -391,6 +396,18 @@ describe("pooled native Codex recovers a pre-output upstream refusal (#6969)", (
     for (const socket of FakeWebSocket.instances) {
       expect(JSON.parse(socket.sent[0]!).model).toBe("gpt-5.5");
     }
+  });
+
+  test("main waits longer for an authoritative pre-output WebSocket overload when opted in", async () => {
+    const config = poolConfig([]);
+    config.providers.openai!.codexAccountMode = "direct";
+    config.providers.openai!.transientRetryOn5xx = { attempts: 2, overloadBackoff: "extended" };
+    FakeWebSocket.plan = ["heartbeat-bare-then-refuse", "ok"];
+    const { body } = await send(config);
+    expect(body).toContain("response.completed");
+    expect(sockets()).toEqual(["Bearer caller-access", "Bearer caller-access"]);
+    const [first, retry] = FakeWebSocket.instances;
+    expect(retry!.openedAt - first!.openedAt).toBeGreaterThanOrEqual(1_590);
   });
 
   test.each([
@@ -495,6 +512,28 @@ describe("pooled native Codex recovers a pre-output upstream refusal (#6969)", (
     expect(body).toContain("server_is_overloaded");
     expect(sockets()).toEqual(["Bearer work-access", "Bearer work-access", "Bearer work-access"]);
     expect(failures(WORK)).toBe(1);
+  });
+
+  test("a refusal the upstream queued past the slow-attempt bound still takes the same-account ladder", async () => {
+    // The slow-attempt guard returns a 5xx that took longer than 15 s. A held pre-output refusal is
+    // slow only because the upstream queued the turn before refusing it, so it is still resent.
+    const realNow = Date.now.bind(Date);
+    let skew = 0;
+    const clock = spyOn(Date, "now").mockImplementation(() => realNow() + skew);
+    try {
+      FakeWebSocket.beforeRefusal = () => {
+        skew += 16_000;
+        FakeWebSocket.beforeRefusal = undefined;
+      };
+      FakeWebSocket.plan = ["refuse", "ok"];
+      const { response, body } = await send(poolConfig([WORK]));
+      expect(response.status).toBe(200);
+      expect(body).toContain("response.completed");
+      expect(body).not.toContain("server_is_overloaded");
+      expect(sockets()).toEqual(["Bearer work-access", "Bearer work-access"]);
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   test("a pinned account never moves to another account", async () => {

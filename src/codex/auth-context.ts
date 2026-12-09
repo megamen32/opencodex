@@ -66,12 +66,16 @@ import {
 } from "./lineage";
 import {
   cachedDeniedCodexAccountIdsForModel,
+  modelGrantRefusalMessage,
   entitledCodexAccountIdsForModel,
   isDirectCallerEntitledToCodexModel,
   resolveCodexModelEntitlements,
 } from "./model-entitlements";
 import { ACCOUNT_GATED_NATIVE_OPENAI_MODELS, NATIVE_RESERVE_MODEL } from "./catalog/native-models";
-import type { CodexCooldownSource, CodexQuotaScope } from "./routing";
+import { daybreakAccountRanks } from "./daybreak-model-choice";
+import type { CodexQuotaScope } from "./routing";
+import { CodexAccountCooldownError } from "./auth-cooldown-error";
+export { CodexAccountCooldownError } from "./auth-cooldown-error";
 import { maskAccountId } from "../lib/privacy";
 import { formatErrorResponse, formatUsageLimitReachedResponse } from "../bridge";
 import { nextCodexPoolRecoveryAt } from "./routing/pool-recovery";
@@ -454,27 +458,6 @@ export class CodexDirectAuthenticationError extends Error {
 
 export function hasCallerCodexBearer(headers: Headers): boolean {
   return /^Bearer\s+\S+/i.test(headers.get("authorization")?.trim() ?? "");
-}
-
-export class CodexAccountCooldownError extends Error {
-  accountId: string;
-  cooldownUntil: number;
-  cooldownSource?: CodexCooldownSource;
-  quotaScope?: CodexQuotaScope;
-
-  constructor(
-    accountId: string,
-    cooldownUntil: number,
-    cooldownSource?: CodexCooldownSource,
-    quotaScope?: CodexQuotaScope,
-  ) {
-    super("Selected Codex account is cooling down");
-    this.name = "CodexAccountCooldownError";
-    this.accountId = accountId;
-    this.cooldownUntil = cooldownUntil;
-    this.cooldownSource = cooldownSource;
-    this.quotaScope = quotaScope;
-  }
 }
 
 export class CodexMainAccountHardLockError extends CodexAccountCooldownError {
@@ -984,6 +967,8 @@ export interface ResolveCodexAuthContextOptions {
   primeCodexPoolQuotas?: (config: OcxConfig, reason: string) => Promise<void>;
   /** Test seam for account-gated native model discovery. */
   resolveCodexModelEntitlements?: typeof resolveCodexModelEntitlements;
+  /** Only the canonical Daybreak Blue alias uses program-aware Pool selection. */
+  daybreakSelection?: { model?: string };
   /** Direct requests admitted with a proxy bearer substitute the stored native-main credential. */
   substituteMainCredentialForDirect?: boolean;
   /** A validated native Codex bearer may serve this request without entering Pool state. */
@@ -1224,7 +1209,7 @@ async function resolveCodexAuthContextUnannotated(
         if (!entitled) {
           throw new CodexModelAvailabilityError(
             "unsupported",
-            "The selected ChatGPT account does not support this model",
+            modelGrantRefusalMessage(undefined, options.modelId, MAIN_CODEX_ACCOUNT_ID),
           );
         }
       }
@@ -1260,17 +1245,15 @@ async function resolveCodexAuthContextUnannotated(
       }
       assertMainAccountPolicy(policy);
       if (options.modelId && ACCOUNT_GATED_NATIVE_OPENAI_MODELS.has(options.modelId)) {
-        const entitled = entitledCodexAccountIdsForModel(
-          await (options.resolveCodexModelEntitlements ?? resolveCodexModelEntitlements)(config, {
-            signal: options.signal,
-            nativeMainRefreshDependencies: options.nativeMainRefreshDependencies,
-          }),
-          options.modelId,
-        )?.has(MAIN_CODEX_ACCOUNT_ID) === true;
+        const snapshot = await (options.resolveCodexModelEntitlements ?? resolveCodexModelEntitlements)(config, {
+          signal: options.signal,
+          nativeMainRefreshDependencies: options.nativeMainRefreshDependencies,
+        });
+        const entitled = entitledCodexAccountIdsForModel(snapshot, options.modelId)?.has(MAIN_CODEX_ACCOUNT_ID) === true;
         if (!entitled) {
           throw new CodexModelAvailabilityError(
             "unsupported",
-            "The selected ChatGPT account does not support this model",
+            modelGrantRefusalMessage(snapshot, options.modelId, MAIN_CODEX_ACCOUNT_ID),
           );
         }
       }
@@ -1392,8 +1375,10 @@ async function resolveCodexAuthContextUnannotated(
         nativeMainRefreshDependencies: options.nativeMainRefreshDependencies,
       })
       : undefined;
+    const daybreakRanks = entitlementSnapshot && options.daybreakSelection
+      ? daybreakAccountRanks(entitlementSnapshot, options.daybreakSelection.model) : undefined;
     const entitledAccountIds = entitlementSnapshot
-      ? entitledCodexAccountIdsForModel(entitlementSnapshot, options.modelId)
+      ? daybreakRanks ? new Set(daybreakRanks.keys()) : entitledCodexAccountIdsForModel(entitlementSnapshot, options.modelId)
       : undefined;
     const modelEligibleAccountIds = entitledAccountIds
       ? new Set([...entitledAccountIds].filter(candidate => !excludeAccountIds?.has(candidate)))
@@ -1432,6 +1417,7 @@ async function resolveCodexAuthContextUnannotated(
         : options.isMainAccountTokenLive,
       modelEligibleAccountIds,
       deniedModelAccountIds,
+      daybreakAccountRanks: options.daybreakSelection?.model === undefined ? daybreakRanks : undefined,
       requestOwnedMainCredential: requestScopedMainCredential,
       // Request-scoped and deliberately absent from `sharedStateSelectionOptions`: one
       // conversation's attachments say nothing about where unrelated threads should be served.
@@ -1524,7 +1510,7 @@ async function resolveCodexAuthContextUnannotated(
         if (modelEligibleAccountIds && !modelEligibleAccountIds.has(fixedAccountId)) {
           throw new CodexModelAvailabilityError(
             "unsupported",
-            "Selected Codex account does not support this model",
+            modelGrantRefusalMessage(entitlementSnapshot, options.modelId, fixedAccountId),
           );
         }
         const mainReason = fixedAccountId === MAIN_CODEX_ACCOUNT_ID && !nativeMainReadsForbidden
@@ -1550,11 +1536,12 @@ async function resolveCodexAuthContextUnannotated(
       }
       if (modelEligibleAccountIds !== undefined) {
         const unsupported = entitledAccountIds?.size === 0 && !mainModelGrantUnobserved;
+        const unavailableMessage = entitledAccountIds?.size
+          ? "Codex accounts that support this model are currently unavailable"
+          : "No confirmed model grant is available under the current Codex account selection.";
         throw new CodexModelAvailabilityError(
           unsupported ? "unsupported" : "temporarily_unavailable",
-          unsupported
-            ? "No eligible Codex account supports this model"
-            : "Codex accounts that support this model are currently unavailable",
+          unsupported ? modelGrantRefusalMessage(entitlementSnapshot, options.modelId) : unavailableMessage,
         );
       }
       throw new CodexPoolAuthenticationError(undefined, {
@@ -1583,9 +1570,8 @@ async function resolveCodexAuthContextUnannotated(
     if (modelEligibleAccountIds && !modelEligibleAccountIds.has(accountId)) {
       throw new CodexModelAvailabilityError(
         "unsupported",
-        fixedAccountId !== undefined
-          ? "Selected Codex account does not support this model"
-          : "No eligible Codex account supports this model",
+        modelGrantRefusalMessage(entitlementSnapshot, options.modelId,
+          fixedAccountId ?? (modelEligibleAccountIds.size > 0 ? accountId : undefined)),
       );
     }
     if (fixedAccountId !== undefined) {

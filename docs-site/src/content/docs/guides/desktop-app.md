@@ -343,23 +343,62 @@ project's signed updater public key before installation. On macOS, in-app update
 The release manifest is generated only when the updater key secret is configured and then
 requires all four platforms to be signed.
 
-On Windows you can also update without the app window, for example over SSH. Run the installation's own `ocx.exe` from an elevated terminal signed in as
-the Windows account that runs OpenCodex:
-`"C:\Program Files\OpenCodex\ocx.exe" update --desktop` (adjust the folder if you installed
-elsewhere). A service, a SYSTEM scheduled task or another account has its own OpenCodex home, does
-not find this proxy, and would leave it running the old version. It checks the same published release the tray does, verifies the MSI with the same
-updater key and refuses on any mismatch, installs it silently, and then restarts the proxy that
-is still running the old version so that the new version is the one answering. Add `--check` to
-only report what is published and what is running, and `--json` for a machine-readable result.
-Exit code 0 means done or already current; 1 means nothing was installed; 2 means the update is
-installed but the old proxy is still running (or Windows must restart first); 3 means the
-installer did not finish in time. A proxy started from another installation is never stopped;
-the message names it and says how to restart it. The tray app itself keeps running its previous
-version until you quit and reopen it.
+You can also update without the app window, for example over SSH, with the installation's own
+`ocx` signed in as the account that runs OpenCodex:
+
+- Windows, from an elevated terminal: `"C:\Program Files\OpenCodex\ocx.exe" update --desktop`
+  (adjust the folder if you installed elsewhere);
+- macOS: `/Applications/OpenCodex.app/Contents/MacOS/ocx update --desktop`;
+- Linux, Debian package, as root or with non-interactive `sudo` allowed: `/usr/bin/ocx update --desktop`.
+
+A service, a SYSTEM scheduled task or another account has its own OpenCodex home, does not find
+this proxy, and would leave it running the old version. The command checks the same published
+release the tray does, verifies the package with the same updater key and its published SHA-256,
+refuses on any mismatch, and installs it: silently on Windows, by swapping the app bundle in one
+step on macOS, and through `dpkg` on Linux. On Windows and macOS it then restarts the proxy that is
+still running the old version so that the new version is the one answering; on Linux it leaves the
+proxy running and prints the command that restarts it. Add `--check` to only report what is
+published, what is running and whether this account can install, and `--json` for a
+machine-readable result. Exit code 0 means done or already current; 1 means nothing was installed;
+2 means the update is installed but the old proxy is still running (or Windows must restart
+first); 3 means the outcome needs a look (an installer that did not finish in time, or an
+interrupted update); 77 means this account lacks the rights to install. A proxy started from
+another installation is never stopped; the message names it and says how to restart it. The tray
+app itself keeps running its previous version until you quit and reopen it. An AppImage is updated
+by the app's own updater only.
 
 If you installed an MSI by hand, the old proxy keeps serving until it restarts. `ocx status`
-then says that the installed version is newer than the running proxy and prints the
-`ocx update --desktop` command that replaces it.
+run with the installation's own `ocx` then says that the installed version is newer than the
+running proxy and prints the command that replaces it (see below).
+
+### When the app and the proxy run different versions
+
+The desktop app does not attach to a proxy that runs a different OpenCodex version than the one
+it bundles, because its dashboard would then drive a runtime it was not built for. Instead the
+startup page stops at **Attaching**, shows both versions and names the command that fixes this
+machine. Run it (the Windows commands are written for PowerShell), then choose **Retry**:
+
+- **The proxy is older and runs from the separately installed `opencodex` package** (for example a
+  background service installed with npm): `opencodex update --yes --json --version <app version>`.
+  Unless its JSON result shows both `"applied":true` and `"healthy":true`, run
+  `opencodex service restart`. On macOS and Linux both commands start with `OCX_NO_DESKTOP_HANDOFF=1`,
+  so they and the service refresh the update runs stay with the package rather than the app's `ocx`. Taking the
+  proxy over from the app is not a lasting fix, because the service starts it again at the next
+  sign-in.
+- **The proxy is older and is a background service already running the app's bundled `ocx`**:
+  `& "<install folder>\ocx.exe" service restart` (on macOS and Linux, the bundled `ocx` path).
+- **The proxy is older and no service manages it**: `& "<install folder>\ocx.exe" stop`; the app
+  then starts its own proxy.
+- **The proxy is older and another running OpenCodex Desktop from this installation started it**:
+  choose **Quit** in that app's tray menu, which also stops its proxy. Stopping the proxy alone does
+  not last, because that app starts it again.
+- **The proxy is newer than the app**: update the app with **Check for Updates…** in the tray menu
+  (on Windows also `ocx.exe update --desktop` from an elevated terminal).
+
+When the app cannot tell who runs or supervises the proxy, or no command it could name would work
+(for example another installation's app supervises it), it keeps attaching as before and shows the version
+warning in the startup details. A proxy shared with a Remote Link Home (a Child's client runtime) is
+always attached to.
 
 ## Widget
 

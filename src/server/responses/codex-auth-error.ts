@@ -1,3 +1,4 @@
+import { CodexDaybreakSelectionError } from "../../codex/daybreak-model-choice";
 import { markProxyError, markProxyQuotaExhaustion } from "../../lib/client-error-body";
 import { CodexInstallationIdUnavailableError } from "../../codex/installation-id";
 import { formatErrorResponse } from "../../bridge";
@@ -90,6 +91,9 @@ export function mapCodexAuthContextErrorToResponse(
   if (error instanceof CodexRecoveryWithheldError) {
     const retryAfter = String(Math.max(1, Math.ceil((error.cooldownUntil - options.now) / 1000)));
     return markProxyError(formatErrorResponse(503, "server_busy", error.message, { retryAfter }), "recovery");
+  }
+  if (error instanceof CodexDaybreakSelectionError) {
+    return markProxyError(formatErrorResponse(400, "invalid_request_error", error.message), "model_availability");
   }
   if (error instanceof CodexAccountCooldownError) {
     const response = cooldownErrorResponse(error, options.now, options.accountSelector);

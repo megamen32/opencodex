@@ -7,9 +7,11 @@ export interface ProvidersConfig {
     hasApiKey?: boolean;
     hasHeaders?: boolean;
     defaultModel?: string;
+    codexDaybreakModel?: string;
+    supportsCodexDaybreakModelSelection?: boolean;
     models?: string[];
     liveModels?: boolean;
-    transientRetryOn5xx?: { enabled?: boolean; attempts?: number; holdMaxMs?: number; waitForRecovery?: boolean };
+    transientRetryOn5xx?: { enabled?: boolean; attempts?: number; holdMaxMs?: number; waitForRecovery?: boolean; overloadBackoff?: "extended" };
     retryOn429?: { enabled?: boolean; attempts?: number; intervalMs?: number; maxIntervalMs?: number; respectRetryAfter?: boolean };
     retryOnReset?: { enabled?: boolean; replacements?: number };
     upstreamHttpVersion?: "auto" | "http1.1" | "h1" | "http2" | "h2";

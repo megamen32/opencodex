@@ -65,6 +65,22 @@ Stopping that sibling with `ocx stop` or a signal leaves their configuration alo
 If the sibling serves a saved Remote Link, `ocx stop` verifies the running instance and its
 Link ownership and stops only that process. Unverified Link ownership or conflicting service
 manager approval leaves the process running and reports an ownership refusal.
+
+When startup is refused because proxy ownership is unverified, the error names the reason. For the
+two PID reasons (`pid-probe-failed`, `pid-identity-unverified`) it also names the recovery: if no
+OpenCodex proxy is running for this home, delete `runtime-port.json` and `ocx.pid` in
+`$OPENCODEX_HOME` (`~/.opencodex` when it is unset), then start again. A runtime record written by
+a current version carries its owner's process creation time and PID namespace, so on macOS, Windows
+and a Linux host's own PID namespace a recorded PID that another process reuses later (after a reboot,
+for example) is recognised and startup proceeds by itself. A container's own PID namespace is compared
+only within one boot: after a reboot, a reused PID there is recognised only when its readable command
+line shows a program other than OpenCodex, and startup still refuses when the command line is
+unreadable or the process belongs to another user; remove the two files once as above. A record
+written by 2.100.13 or earlier has no PID namespace: if its PID is reused, startup can keep refusing
+until you remove the two files once, and the record written next uses the new format. On Windows the
+creation time comes from the process handle, or from CIM when the handle cannot be opened; CI
+exercises the handle path on Windows runners, and the CIM path has not been checked on a real host.
+
 While it runs, the proxy also
 keeps Codex pointed at itself: when the opencodex routing in `~/.codex/config.toml` names another
 local port where no opencodex has answered for about 20 seconds (an instance that re-pointed it and
@@ -379,6 +395,11 @@ changed to `openai`, `exec` is normalized to `cli`, and the event marker is set.
 legitimate dedicated-provider history. Back up the state and run it only when that full scope is
 intended.
 
+Preflight stops before relabeling and reports `history_rollout_uninspectable` if a thread’s history
+exists only as `.jsonl.zst`, the last record lacks a terminating newline, or the final records
+cannot be classified within the 16 MiB read limit.
+Leave the existing files in place. This command does not rebuild the mobile conversation index.
+
 ### `ocx recover-history --ocx-compaction <thread-id> --yes`
 
 Repair one thread that was compacted through a routed provider before resuming it through native
@@ -422,6 +443,13 @@ restart the proxy using the intended current installation; for a background serv
 `ocx service repair` would reload nothing and keep the old process serving. If the proxy is newer, upgrade the CLI
 or resolve `PATH` to the intended installation. These diagnostics do not repair the service or
 change whether requests are allowed.
+
+Status and `ocx doctor` also check whether `ocx start` would be refused because proxy ownership cannot be
+verified, the same read-only check the start runs, bounded to one second: status when no proxy answers its
+health check, doctor when it finds no verified live proxy. If so,
+the proxy line and doctor's hint show the start error's text with its recovery step, and `--json` reports
+`proxy.startupRefusal: { reason, message }` (otherwise `null`). It describes the current state, not an earlier
+failure; a check that only runs out of time reports nothing, and a connected client is not checked.
 
 If an update restart reports a blank hostname in the runtime record, it leaves the proxy running.
 Use `ocx status` and `ocx service status` as clues, not proof of ownership or the actual bind.
@@ -922,6 +950,7 @@ On Windows, the install syntax is `ocx service install [--native|--scheduler] [-
 For a fresh Task Scheduler install, the CLI first tries to register the task with the current
 permissions. If Windows denies access, run `ocx service install --scheduler` from an administrator
 PowerShell, or run `ocx service install --scheduler --allow-uac` to allow Windows to ask for elevation.
+The CLI also recognizes the Korean Task Scheduler message `오류: 액세스가 거부되었습니다.` and displays the same instructions.
 The prompt still requires approval and installation can still fail. Without the flag, the CLI
 opens no UAC prompt for registration or for cleanup if the install fails. When rollback attempts to delete the task,
 the CLI reports whether it is still registered if it can verify the result. After any failed install,
@@ -1408,8 +1437,8 @@ Automation can discover support with `ocx capabilities --contracts --json`; the
 cannot be combined with `--route` or `--mutating-only`.
 
 ```bash
-ocx update --plan --json [--tag latest|preview | --version <version>]
-ocx update --yes --json [--version <version>] [--expect-plan <token>] [--not-after <unix-ms>]
+ocx update --plan --json [--tag latest|preview | --version <version> [--allow-downgrade]]
+ocx update --yes --json [--version <version> [--allow-downgrade]] [--expect-plan <token>] [--not-after <unix-ms>]
 ```
 
 Plan emits one `ocx.update.plan/1` JSON object: `currentVersion`, `targetVersion`,
@@ -1419,7 +1448,16 @@ read-only. Reasons are `desktop-app-owned`, `source-checkout`, `mise-managed`,
 `installer-unknown`, `plan-unavailable`, `serving-install-unknown`,
 `cli-not-serving-install`, `runtime-ownership-refused`, `target-unresolved`,
 `downgrade-refused`, and `up-to-date`. `desktop-app-owned` directs updates to the
-Desktop app; uncertain serving identity refuses rather than guessing. Run `ocx start`
+Desktop app; uncertain serving identity refuses rather than guessing. When no earlier
+refusal applies (for example `desktop-app-owned`), a `--version` older than the installed
+one plans as `downgrade-refused` unless `--allow-downgrade` is also given; the flag requires `--version`, never goes below `2.97.0` (the first release with
+this contract), and changes no other refusal. Releases before the one that added the flag reject it
+as invalid usage (64), so pass it only when the target is older than the installed version. A version that is not
+published plans as `target-unresolved`. A CLI that a Debian
+package owns (the Linux desktop package installs `/usr/bin/ocx`) plans as `installer-unknown`;
+`ocx update` names the package update instead, which needs root
+(`sudo apt install ./OpenCodex-VERSION-linux-amd64.deb`), and a Home's `ocx link update`
+reports a Child CLI at `/usr/bin/ocx` as the owner action `deb-managed` with that command. Run `ocx start`
 or `ocx stop` to settle a stale runtime record before planning again.
 
 Apply emits one `ocx.update.result/1` object with `applied`, `fromVersion`,
@@ -1438,9 +1476,31 @@ Orchestrated apply exits 0 when verified or already up to date, 10 on refusal,
 the runtime when required), 12 when the outcome is unverified or still running,
 and 64 for invalid usage. `rolledBack` is true only when an actual installer
 rollback and its verification succeeded. A plan command emits its plan with exit 0;
-the `canApply` and `reason` fields describe eligibility.
+the `canApply` and `reason` fields describe eligibility. An apply that exits 10, 11 or 12 also writes one line to stderr,
+`opencodex: update refused|failed|unverified (<code>): <reason>`, matching its exit code and the
+`error` code; stdout carries only the JSON result. Invalid usage (64) prints the usage line instead.
 
-Compiled standalone installs, including the Windows MSI Desktop bundle, are updated through **Check for Updates…** in OpenCodex Desktop, by `ocx update --desktop` on a Windows Desktop installation (below), or by reinstalling the standalone binary from [GitHub Releases](https://github.com/lidge-jun/opencodex/releases). `ocx system update check` reports `installer: "standalone"`, `canUpdate: false`, and `reason: "standalone_install"` with that guidance. `ocx update` without `--desktop` exits unsuccessfully with the same hint; it does not run a package-manager update for the compiled executable. A genuine source checkout still reports `installer: "source"` and `reason: "source_checkout"`.
+An orchestrator can run the installed `ocx` by absolute path from a shell whose
+`PATH` has no npm or Bun. For npm and Bun global installs on Linux, plan
+and apply can append the installation's own `bin` directory (`<prefix>/bin` for npm,
+`~/.bun/bin` for Bun) after the existing `PATH` entries. Only if that directory qualifies
+does the updater also consider the directory of the Node executable running `ocx`.
+Both directories must pass the same checks. A directory is used only when every part of
+its path, and every link followed to reach it or the `npm`, `node` and `bun` in it, is
+owned by you or root and no other user can change it. Its resolved directory name must also fit
+into a single PATH entry. Linux directories containing a colon are skipped.
+
+For both npm and Bun installs, plan and apply use `npm view` to resolve the target, even
+with `--version`. Apply uses `bun` to install a Bun update. If the installation's `bin`
+directory is skipped, put `npm` on the caller's `PATH` and, for a Bun install, `bun` too.
+If `npm` starts with `#!/usr/bin/env node`, `node` must be available on the resulting `PATH`.
+If only the Node directory is skipped, make sure another directory on that `PATH` supplies `node`.
+
+pnpm installs, and every install on macOS
+(where access control lists can grant write access the file mode does not show) and Windows,
+still need the package manager on `PATH`.
+
+Compiled standalone installs, including the Windows MSI Desktop bundle, are updated through **Check for Updates…** in OpenCodex Desktop, by `ocx update --desktop` on a Windows, macOS or Debian-package Desktop installation (below), or by reinstalling the standalone binary from [GitHub Releases](https://github.com/lidge-jun/opencodex/releases). `ocx system update check` reports `installer: "standalone"`, `canUpdate: false`, and `reason: "standalone_install"` with that guidance. `ocx update` without `--desktop` exits unsuccessfully with the same hint; it does not run a package-manager update for the compiled executable. When a Debian package owns the executable (the Linux desktop package's `/usr/bin/ocx`), both name the package update instead (above). A genuine source checkout still reports `installer: "source"` and `reason: "source_checkout"`.
 
 If your host already uses an external updater, such as a systemd timer that deploys
 and switches versioned source trees under `/opt/opencodex/releases/`, set
@@ -1459,59 +1519,92 @@ with the selected npm channel. A successful lookup reports
 without a `git pull` hint. If npm cannot supply the latest version, the check
 reports `reason: "latest_unavailable"` and the dashboard offers a retry.
 
-#### Headless Windows Desktop update
+#### Headless Desktop update
 
 ```bash
-ocx update --desktop [--check] [--json]
+ocx update --desktop [--check] [--json] [--version <version>]
 ```
 
-Run this with the Windows Desktop installation's own `ocx.exe` (the one beside
-`opencodex-desktop.exe`), from an elevated terminal or SSH session signed in as the account that
-runs the proxy. The command finds the proxy through that account's OpenCodex home: a service, a
-SYSTEM scheduled task or another administrator account has a different home, does not find it,
-and would install the update but leave the old proxy serving. Any other `ocx`
-exits 64 without changing anything. It reads the release feed the app's updater uses and, when
-a newer version is published:
+Updates an OpenCodex Desktop installation without its window, for example over SSH or from an
+automation host. Run it with the installation's own `ocx`, signed in as the account that runs the
+proxy (the command finds the proxy through that account's OpenCodex home):
 
-1. downloads the Windows MSI from the exact GitHub release asset over HTTPS (at most three
-   redirects to GitHub's release-asset hosts, a 1 GiB cap, and connect, idle and total
+| Installation | Its `ocx` | Installs | Rights needed |
+|---|---|---|---|
+| Windows MSI | `C:\Program Files\OpenCodex\ocx.exe` (beside `opencodex-desktop.exe`) | `OpenCodex-<v>-windows-x64.msi`, silently | an elevated terminal |
+| macOS app | `/Applications/OpenCodex.app/Contents/MacOS/ocx` | `OpenCodex-<v>-macos.app.tar.gz`, swapped in atomically | write access to the app and its folder |
+| Linux Debian package `open-codex` (x86-64) | `/usr/bin/ocx` | `OpenCodex-<v>-linux-amd64.deb`, through `dpkg` | root, or non-interactive `sudo` (`sudo -n`) |
+
+Any other `ocx`, including an AppImage, exits 64 without changing anything (the AppImage is
+updated by the app's own updater). The command reads the release feed the app's updater uses and,
+when a newer version is published:
+
+1. downloads the installation's package from the exact GitHub release asset over HTTPS (at most
+   three redirects to GitHub's release-asset hosts, a 1 GiB cap, and connect, idle and total
    deadlines), sending no credentials;
-2. verifies it with the app updater's embedded public key, refusing a bad or missing signature,
-   a signature for another version or platform, or a file that is not an MSI. It saves the MSI
-   and its log in a new folder (from an elevated session, under `%SystemRoot%\Temp` with access
-   for SYSTEM and Administrators only, so no program without those rights can replace the file
-   before the installer opens it) and verifies the saved copy again;
-3. renames its own running `ocx.exe` aside within the installation folder and puts a copy back
-   under the installed name, so the installer does not have to close the command that started it
-   and an interrupted command leaves nothing to put back (Windows Installer finishes or rolls back
-   on its own), runs
-   `msiexec /i <msi> /qn /norestart /l*v <log>` and waits for its exit code (0 and 3010 are
-   success; 3010 means Windows must restart to replace files that were in use). After a failed
-   install the folder keeps the previous `ocx.exe` and the log; an installer still running after
-   15 minutes is left alone with its staging folder;
-4. checks that the installed `ocx.exe` reports the new version, and only then schedules the
-   moved file for deletion at the next restart (each run also removes earlier leftovers);
-5. restarts the proxy that still serves the old version through its own in-place restart, so
-   Desktop, the service, or the detached proxy starts the installed executable, and waits until
-   the new version answers `/healthz`. A connected client proxy keeps itself through that
-   restart: when its background service owns it, the installed `ocx service restart` replaces it;
-   when the check proves this installation's OpenCodex Desktop runs exactly that proxy, the
-   installed `ocx stop --json` stops it, as the app's own updater does, and the app starts the new
-   version after a few seconds.
+2. verifies it with the app updater's embedded public key, refusing a bad or missing signature, a
+   signature for another version or platform, or a file of the wrong kind, and checks that the
+   published `.sha256` names the same bytes;
+3. installs it:
+   - **Windows:** saves the MSI and its log in a new folder (from an elevated session, under
+     `%SystemRoot%\Temp` with access for SYSTEM and Administrators only) and verifies the saved copy
+     again, renames its own running `ocx.exe` aside within the installation folder and puts a copy
+     back under the installed name, runs `msiexec /i <msi> /qn /norestart /l*v <log>` and waits for
+     its exit code (0 and 3010 are success; 3010 means Windows must restart to replace files in
+     use). After a failed install the folder keeps the previous `ocx.exe` and the log; an installer
+     still running after 15 minutes is left alone with its staging folder;
+   - **macOS:** unpacks the archive into a private folder beside the app, admitting only ordinary
+     files and folders inside `OpenCodex.app`. Before anything in it runs, its `Info.plist` must
+     name OpenCodex Desktop and exactly the published version, macOS must accept its code signature,
+     and its signing team must equal the installed app's when that one is signed by a team. Its
+     `ocx` must then report the version. The installed and new bundles are exchanged in one step
+     (`renamex_np` with `RENAME_SWAP`), so the app path never goes missing; a volume that cannot
+     do that refuses. If the swapped-in `ocx` does not report the new version, the previous bundle
+     is swapped back. A record in that folder lets the next run finish or undo an interrupted update;
+     `--check` only lists it (`pendingRecovery`);
+   - **Linux:** checks that the package is `open-codex` for amd64 at exactly the published version
+     and that the installed package is cleanly installed, copies the package into a folder only root
+     can write, hashes it there again as root, and runs
+     `dpkg --force-confdef --force-confold -i` with a clean environment. A dpkg failure is reported
+     with the package state dpkg shows afterwards; a dpkg still running after 15 minutes is left
+     alone with its package. Without root or `sudo -n`, nothing is downloaded (exit 77);
+4. checks that the installed `ocx` reports the new version;
+5. on Windows and macOS, restarts the proxy that still serves the old version through its own
+   in-place restart, so Desktop, the service, or the detached proxy starts the installed executable,
+   and waits until the new version answers `/healthz`. On macOS the proxy's identity (executable,
+   process start time and runtime record) is recorded before the bundle is swapped and must be
+   unchanged before it is restarted. A connected client proxy keeps itself through that restart:
+   when its background service owns it, the installed `ocx service restart` replaces it; when the
+   check proves this installation's OpenCodex Desktop runs exactly that proxy, the installed
+   `ocx stop --json` stops it, as the app's own updater does, and the app starts the new version
+   after a few seconds. On Linux the proxy is left running and the result names the command that
+   replaces it (`ocx service restart`, or quit and reopen OpenCodex Desktop).
 
-A proxy whose executable is not this installation's `ocx.exe`, one this home cannot attest,
-or one newer than the installation is never stopped. When no proxy for this home was found, none is
-started (`installed-stopped`). With nothing newer published, the command still restarts an old proxy left behind by an
-earlier MSI install. `--check` reports the published, installed and serving versions without
-downloading or restarting anything.
+A proxy whose executable is not this installation's `ocx`, one this home cannot attest, or one
+newer than the installation is never stopped. When no proxy for this home was found, none is
+started (`installed-stopped`). With nothing newer published, the command still restarts an old
+proxy left behind by an earlier install on Windows; on macOS and Linux it reports that proxy and the command that restarts it, because a path no longer proves which bytes an earlier install replaced. Before anything else an apply finishes or undoes an interrupted earlier macOS update; one it undid ends the run (exit 1, run it again). `--check` reports the published,
+installed and serving versions, whether this account can install (`capability`), and any
+interrupted update, without downloading, recovering or restarting anything. The Desktop app window
+itself keeps running its previous version until you quit and reopen it.
 
-Exit codes: 0 updated, already current, or installed when no proxy for this home was found; 1 nothing was
-installed (refused signature, download failure, or a Windows Installer failure, whose log path
-is printed); 2 installed, but the old proxy is still serving or Windows must restart first;
-3 the installer did not finish within 15 minutes, or reported success without installing the
-new version; 64 invalid usage or not a Windows Desktop installation. `--json` prints one
-`ocx.desktop.headless-update/1` object with `outcome`, `exitCode`, `installedVersion`,
-`targetVersion`, `runtime`, `installer`, `reason` and `message`.
+Exit codes: 0 updated, already current, or installed when no proxy for this home was found; 1
+nothing was installed (refused signature or checksum, download failure, a Windows Installer
+failure whose log path is printed, a bundle swapped back, or another update of this installation
+in progress); 2 installed, but the old proxy is still serving (on Linux by design) or Windows must
+restart first; 3 uncertain: the installer did not finish in time, reported success without
+installing the new version, a dpkg failure, or an interrupted update that needs a person; 64
+invalid usage or not a supported Desktop installation; 77 this account lacks the rights to install.
+`--json` prints exactly one `ocx.desktop.headless-update/1` object on stdout for every exit,
+including usage and unsupported installations, with `outcome`, `exitCode`, `platform`,
+`installKind`, `installedVersion`, `targetVersion`, `artifact` (`name`, `sha256`),
+`capability` (`supported`, `elevation`, `reason`), `pendingRecovery`, `runtime`,
+`installer`, `backup`, `reason` and `message`; progress goes to stderr. `ocx update --plan --json`
+keeps reporting such installations as `reason: "desktop-app-owned"`; an orchestrator then runs
+`ocx update --desktop --check --json` to learn whether this host can update headlessly. `--version <version>`
+acts only on that published version: when the release feed announces another one, the command ends
+`refused` with reason `version_mismatch` (exit 1) before downloading anything, on `--check` and on an
+update. A Home updating a linked Desktop Child passes its own version this way.
 
 When `ocx status` on a Windows Desktop installation sees an installed version newer than the
 running proxy, its version warning names both versions and prints this command.
@@ -1637,7 +1730,7 @@ ocx link sync --link-id <id> (--restart-app-server-only | --restart-codex --yes)
 ocx link restart-codex --link-id <id> [--scope app-server|codex] --yes [--no-wait] [--json]
 ```
 
-These commands start one job on the Home for Home-initiated Children and print it as an `ocx.link.child-job/1` document: `{schema, jobId, op, trigger, restart, state, createdAt, finishedAt, items}`. Each item carries `linkId`, `alias`, `state`, `reason`, `startedAt` and `finishedAt`, and where they apply `hint`, `fromVersion`, `toVersion`, `sync` (`{state, reason}`) and `restart` (`{requested, outcome}`, where `outcome` is `requested`, `unsupported`, `not-run` or `skipped`). What each command runs on the Child, the version floors and the Windows and `ocx-child` limits are in [Operating Children from the Home](/guides/remote-link/#operating-children-from-the-home). A restart names exactly one link; `update`, `restart-codex` and `--restart-codex` need `--yes`.
+These commands start one job on the Home for Home-initiated Children and print it as an `ocx.link.child-job/1` document: `{schema, jobId, op, trigger, restart, state, createdAt, finishedAt, items}`. Each item carries `linkId`, `alias`, `state`, `reason`, `startedAt` and `finishedAt`, and where they apply `hint`, `fromVersion`, `toVersion`, `sync` (`{state, reason}`) and `restart` (`{requested, outcome}`, where `outcome` is `requested`, `unsupported`, `not-run` or `skipped`); an update of a Desktop Child also carries `desktop` (`{outcome, artifactSha256, runtimeVersion}`: the headless outcome, the SHA-256 of the payload the Child verified, or null, and the version its restarted OpenCodex answered with, or null). What each command runs on the Child, the version floors and the Windows and `ocx-child` limits are in [Operating Children from the Home](/guides/remote-link/#operating-children-from-the-home). A restart names exactly one link; `update`, `restart-codex` and `--restart-codex` need `--yes`.
 
 | Exit | Meaning |
 |---|---|
