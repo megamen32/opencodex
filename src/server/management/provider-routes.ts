@@ -55,6 +55,7 @@ import { parseAntigravityAvailableModels } from "../../providers/antigravity-mod
 import { enrichProviderFromCatalog, listKeyLoginProviders } from "../../oauth/key-providers";
 import {
   applyProviderCompatPatchFields,
+  isCanonicalRetryOnlyProviderPatch,
   carryProviderCompatFields, dropStaleEditorProbeProvenance,
   providerCompatFieldConfigError,
   providerOverwriteKeepsDestination,
@@ -1412,13 +1413,7 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
     const canonicalBudgetOnly = name === "openai"
       && keys.length === 1
       && keys[0] === "modelAutoCompactTokenLimits";
-    // Retry-only edits cannot change the already admitted canonical destination.
-    // Keep shape, ownership and canonical-seed validation, but do not require a
-    // fresh DNS lookup merely to change backoff or the number of retries.
-    const canonicalRetryOnly = name === "openai"
-      && isCanonicalOpenAiForwardProvider(config.providers[name]!)
-      && keys.length > 0
-      && keys.every(key => key === "retryOn429" || key === "transientRetryOn5xx" || key === "retryOnReset");
+    const canonicalRetryOnly = isCanonicalRetryOnlyProviderPatch(name, config.providers[name]!, keys);
 
     // codexAccountMode keeps its dedicated side-effect path (quota cache clear, thread map
     // clear, pool prime) and is mutually exclusive with every other patch field.

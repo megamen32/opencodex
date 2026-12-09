@@ -73,7 +73,9 @@ import {
 } from "./model-entitlements";
 import { ACCOUNT_GATED_NATIVE_OPENAI_MODELS, NATIVE_RESERVE_MODEL } from "./catalog/native-models";
 import { daybreakAccountRanks } from "./daybreak-model-choice";
-import type { CodexCooldownSource, CodexQuotaScope } from "./routing";
+import type { CodexQuotaScope } from "./routing";
+import { CodexAccountCooldownError } from "./auth-cooldown-error";
+export { CodexAccountCooldownError } from "./auth-cooldown-error";
 import { maskAccountId } from "../lib/privacy";
 import { formatErrorResponse, formatUsageLimitReachedResponse } from "../bridge";
 import { nextCodexPoolRecoveryAt } from "./routing/pool-recovery";
@@ -456,27 +458,6 @@ export class CodexDirectAuthenticationError extends Error {
 
 export function hasCallerCodexBearer(headers: Headers): boolean {
   return /^Bearer\s+\S+/i.test(headers.get("authorization")?.trim() ?? "");
-}
-
-export class CodexAccountCooldownError extends Error {
-  accountId: string;
-  cooldownUntil: number;
-  cooldownSource?: CodexCooldownSource;
-  quotaScope?: CodexQuotaScope;
-
-  constructor(
-    accountId: string,
-    cooldownUntil: number,
-    cooldownSource?: CodexCooldownSource,
-    quotaScope?: CodexQuotaScope,
-  ) {
-    super("Selected Codex account is cooling down");
-    this.name = "CodexAccountCooldownError";
-    this.accountId = accountId;
-    this.cooldownUntil = cooldownUntil;
-    this.cooldownSource = cooldownSource;
-    this.quotaScope = quotaScope;
-  }
 }
 
 export class CodexMainAccountHardLockError extends CodexAccountCooldownError {

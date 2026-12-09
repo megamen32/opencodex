@@ -8,6 +8,7 @@ import { providerTimeoutOverrideConfigError } from "../../config/schema/leaf-val
 import type { OcxProviderConfig } from "../../types";
 import { providerModelDiscoveryConfigError } from "../../providers/model-discovery-config";
 import { isConcreteCodexDaybreakModelId } from "../../providers/model-discovery-limits";
+import { isCanonicalOpenAiForwardProvider } from "../../providers/openai-tiers";
 
 const TIMEOUT_OVERRIDE_FIELDS = ["connectTimeoutMs", "stallTimeoutSec"] as const;
 
@@ -19,6 +20,14 @@ const TIMEOUT_OVERRIDE_FIELDS = ["connectTimeoutMs", "stallTimeoutSec"] as const
  */
 const RETRY_POLICY_FIELDS = ["retryOn429", "transientRetryOn5xx", "retryOnReset"] as const satisfies
   readonly (keyof OcxProviderConfig)[];
+
+/** Retry-only edits preserve the already admitted canonical credential destination. */
+export function isCanonicalRetryOnlyProviderPatch(
+  name: string, current: OcxProviderConfig, keys: readonly string[],
+): boolean {
+  return name === "openai" && isCanonicalOpenAiForwardProvider(current) && keys.length > 0
+    && keys.every(key => RETRY_POLICY_FIELDS.some(field => field === key));
+}
 
 const RETRY_POLICY_VALIDATORS = {
   retryOn429: retryOn429PolicyConfigError,
