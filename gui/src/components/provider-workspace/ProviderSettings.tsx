@@ -625,8 +625,12 @@ function ProviderSettingsForm({
             <span className="pwi-settings-label">{t("pws.subscriptionRetries")}</span>
             <input className="input" type="number" min="0" max="999" step="1"
               aria-label={t("pws.subscriptionRetries")} value={subscriptionRetries} onChange={e => {
-                setSubscriptionRetries(e.target.value);
-                if (Number(e.target.value) === 0) setExtendedOverloadWait(false);
+                const value = e.target.value;
+                setSubscriptionRetries(value);
+                const retries = Number(value);
+                if (value.trim() === "" || (Number.isFinite(retries) && retries === 0)) {
+                  setExtendedOverloadWait(false);
+                }
               }}
               placeholder={t("pws.subscriptionRetriesDefault")} />
             <span className="pwi-settings-hint">{t("pws.retryExtendedHint")}</span>

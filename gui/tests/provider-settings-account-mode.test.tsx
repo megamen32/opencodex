@@ -157,6 +157,11 @@ test("the ChatGPT settings input saves the extended number of extra retries", as
   await enterRetries("5");
   expect(selectValue(wait()!)).toBe("standard");
   await chooseOption(wait()!, "extended");
+  await enterRetries("0");
+  expect(wait()).toBeNull();
+  await enterRetries("5");
+  expect(selectValue(wait()!)).toBe("standard");
+  await chooseOption(wait()!, "extended");
   await enterRetries("");
   expect(wait()).toBeNull();
   await enterRetries("999");

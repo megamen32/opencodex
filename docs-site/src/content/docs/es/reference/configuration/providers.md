@@ -1381,3 +1381,11 @@ Las etiquetas de modelos nativos configuradas también se ofrecen mediante `GET 
 La pausa automática nunca reanuda por sí sola; un login explícito limpia la pausa que registró sobre la credencial sustituida. [`resume --if-healthy`](/es/reference/cli/providers-accounts/#resume-if-healthy) exige lectura nueva correcta. Una pausa manual permanece hasta reanudarla.
 
 Para un proveedor Ark Kimi Responses personalizado, `arkKimiResponsesModels` lista IDs exactos del modelo o endpoint que rechazan includes de salida cifrada y replay de razonamiento huérfano. Está sin definir por defecto; usa el ID de origen, no su alias visible.
+
+<a id="retry-policy-in-the-provider-editor"></a>
+
+### Política de reintentos en el editor de proveedores
+
+Para el proveedor OpenAI integrado, abre Providers → OpenAI → Settings → Retry policy. Los presupuestos ampliados de reintentos transitorios admiten hasta 1.000 envíos en total (incluido el original), con un backoff exponencial más lento y sin cambiar las protecciones de gasto y envío. Esperar la recuperación hasta la cancelación solo se aplica a una espera local antes del envío; no elimina los límites de cuota ni repite una inferencia ambigua. La política de 429 y los reemplazos acotados por reinicios de conexión se configuran por separado.
+
+Cuando la recuperación transitoria del destino canónico OpenAI está habilitada con `waitForRecovery: true`, los reintentos independientes de Responses nativo y de compactación respetan un `Retry-After` válido del origen en respuestas 5xx de hasta 600 segundos, en lugar de los 60 segundos predeterminados. Las instrucciones que superan ese límite se devuelven intactas, nunca se acortan. Los intentos de Combo conservan su presupuesto de espera existente para no retrasar el failover. El registro del servicio emite JSON con el prefijo `[ocx-retry-telemetry]` que contiene las instrucciones de espera analizadas, la espera programada y la transcurrida, el motivo de parada, el consumo del presupuesto de envíos y, cuando están disponibles, el ID existente de la solicitud lógica y el contador de envíos físicos. Una respuesta HTTP recuperada no demuestra que la tarea de un agente haya terminado.
